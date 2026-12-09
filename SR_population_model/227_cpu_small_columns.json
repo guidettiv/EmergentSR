@@ -1,0 +1,23 @@
+{
+  "columns": {
+    "x1": "lread",
+    "x2": "lwrite",
+    "x3": "scall",
+    "x4": "sread",
+    "x5": "swrite",
+    "x6": "fork",
+    "x7": "exec",
+    "x8": "rchar",
+    "x9": "wchar",
+    "x10": "runqsz",
+    "x11": "freemem",
+    "x12": "freeswap"
+  },
+  "dropped": [],
+  "test_size": 0.25,
+  "random_state": 0,
+  "source": "PMLB",
+  "train_rows": 1000,
+  "train_rows_before_subsampling": 6144,
+  "anchor_rows": 19
+}

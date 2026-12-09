@@ -10,3 +10,10 @@ dependencies:
   - matplotlib
   - joblib
   - jupyter
+  - pip
+  - pip:
+      # only to regenerate the Pareto fronts and the PMLB splits (code/SR_run/)
+      - pyoperon==0.6.2
+      - pysr
+      - pmlb
+      - scikit-learn

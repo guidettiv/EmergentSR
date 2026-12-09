@@ -1,0 +1,14 @@
+{
+  "columns": {
+    "x1": "cars_per_hour",
+    "x2": "temperature_at_2m",
+    "x3": "wind_speed",
+    "x4": "temperature_diff_2m_25m",
+    "x5": "wind_direction",
+    "x6": "hour_of_day",
+    "x7": "day"
+  },
+  "test_size": 0.25,
+  "random_state": 0,
+  "source": "PMLB"
+}

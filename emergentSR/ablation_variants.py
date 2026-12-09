@@ -1,84 +1,73 @@
 """
-emergentSR.ablation_variants
-============================
+ablation_variants.py
+====================
 
-Baseline / ablation pruning drivers.  Each variant changes a single, nameable
-design choice with respect to the full method
-(``emergent.remove_and_recalibrate_sloppy_parameters`` looped over its four
-modes):
-
-    variant       candidate rule                       acceptance / stop rule
-    ---------------------------------------------------------------------------
-    full method   4 Fisher modes (unident. + zero +    CV feasibility band
-                  inf + signed-ident), looped          (+ BIC tie-break)
-    sloppy_only   strict MBAM/BR: the SINGLE smallest- CV gate; stop when the
-                  eigenvalue direction each step       sloppiest move is rejected
-    zero_only     zero move via Wald stat, ALL params  CV gate (unchanged)
-    magnitude     smallest |theta| below a relative    threshold ONLY (no test);
-                  scale threshold tau, iterative       stop when none below tau
-    no_cv_bic     IDENTICAL 4-mode staged procedure    BIC band (dBIC < 3)
-                  as the full method (same masks,
-                  pools, menus, mode order)
-
-Why these baselines
--------------------
-* ``sloppy_only`` is the "sensitivity is the only signal" comparator (MBAM /
-  Bayesian-reduction style).  It does NOT restrict itself to formally
-  unidentifiable directions -- that would merely be a subset of the full
-  method.  Each iteration it recomputes the Fisher spectrum and attempts to
-  remove the *single smallest-eigenvalue* direction (a dynamic,
-  spectrum-relative choice), saturating it to its best boundary.  The CV gate
-  decides admissibility; the loop stops when even the sloppiest direction can
-  no longer be removed without leaving the CV band.  It keeps the
-  parameter-indexed ordering of ``compute_eigenvecs_eigenvals_and_alignment``
-  (dominant eigendirection of each parameter): the baseline is *defined* as
-  "follow the smallest-eigenvalue direction".
-
-* ``magnitude`` is the standard naive floor (Han et al.): set a threshold
-  ``tau`` relative to the coefficient scale and iteratively zero the
-  smallest-|theta| parameter below ``tau``, refitting between removals.  There
-  is NO statistical test and NO CV gate.  A coefficient whose zeroing is not
-  evaluable (theta=0 is a singular point of the model, e.g. log(theta*x), or
-  the refit fails) is skipped rather than aborting the run; the skip list is
-  reset after every successful removal.
-
-* ``zero_only`` and ``no_cv_bic`` keep the full method's machinery and change
-  exactly one thing (candidate menu scope / acceptance gate).  ``zero_only``
-  neutralises the unidentifiable set (``lambda_threshold=-1e18``,
-  ``lambda_gap_threshold=1e18``) so every parameter is eligible.
-
-The shared tolerances (snr_sq, beta, cv_equiv_k, ident_threshold,
-selection_tol, lambda thresholds) must be passed with the values used by the
-full method in the same run, or an ablation changes more than one thing.
-
-Every variant returns the same 10-tuple as
-``remove_and_recalibrate_sloppy_parameters`` (last entry = number of removed
-parameters):
+Comparison operators. Each one changes one design choice of FGP (the four modes of
+``remove_and_recalibrate_sloppy_parameters``, looped) and returns the same 10-tuple,
+so all of them can be run from the same fitted starting model:
 
     (new_model_sym, new_params, model_func, theta_mle, sigma_noise,
      jac_funcs, df, criterion_value, second_crit_value, n_removed)
+
+    variant       candidate rule                                acceptance / stop rule
+    -----------------------------------------------------------------------------------
+    sloppy_only   the parameter loading most on the smallest-    CV gate; stops at the
+                  eigenvalue direction, at its best boundary     first rejected move
+    zero_only     theta_k = 0, every parameter eligible          CV gate, as FGP
+                  (no unidentifiable set)
+    magnitude     smallest |theta_k| below 0.01 max|theta|,      none (no test)
+                  set to 0, refitted from scratch
+    no_cv_bic     the four FGP modes and screens                 dBIC < 3, no CV
+    magnitude_cv  the magnitude proposal (only on request)       CV gate
+
+magnitude: a coefficient whose zeroing leaves the model undefined or not refittable is
+skipped and the next smallest one is tried; skipped coefficients become eligible again
+after every removal. Skips are logged in ``MAGNITUDE_SKIPS`` (``pop_magnitude_skips``).
+The CV returned by magnitude and no_cv_bic is computed for reporting only.
+
+Shared tolerances (snr_sq, beta, cv_equiv_k, lambda thresholds) are passed by the caller
+and must be those of FGP.
 """
 
 import numpy as np
 import sympy as sp
 
-from .emergent import (
-    unidentifiable_parameter_set,
-    remove_and_recalibrate_sloppy_parameters,
-    find_saturation_bound,
-    select_best_pruning_result,
-    compute_lambdify_and_mle_estimates,
-    compute_eigenvecs_eigenvals_and_alignment,
-    bic_for_sympy_model,
-    kfold_cv_mse_for_sympy_model,
-    signed_identification_candidates,
-    record_snapshot,
-    fisher_distance_sq_to_signed_equality_boundary,
-    safe_fisher_pinv,
-    pruning_move_priority,
-    _as_len_n,
-)
-
+# Robust import: works whether the module is imported as
+# ``emergentSR.ablation_variants`` (package) or ``ablation_variants`` (cwd).
+try:  # package import first, so every caller shares ONE emergentSR.emergent module object
+    from emergentSR.emergent import (
+        unidentifiable_parameter_set,
+        remove_and_recalibrate_sloppy_parameters,
+        find_saturation_bound,
+        select_best_pruning_result,
+        compute_lambdify_and_mle_estimates,
+        compute_eigenvecs_eigenvals_and_alignment,
+        bic_for_sympy_model,
+        kfold_cv_mse_for_sympy_model,
+        signed_identification_candidates,
+        record_snapshot,
+        fisher_distance_sq_to_signed_equality_boundary,
+        safe_fisher_pinv,
+        pruning_move_priority,
+        _as_len_n,
+    )
+except ImportError:  # pragma: no cover  (module imported from inside emergentSR/)
+    from emergent import (
+        unidentifiable_parameter_set,
+        remove_and_recalibrate_sloppy_parameters,
+        find_saturation_bound,
+        select_best_pruning_result,
+        compute_lambdify_and_mle_estimates,
+        compute_eigenvecs_eigenvals_and_alignment,
+        bic_for_sympy_model,
+        kfold_cv_mse_for_sympy_model,
+        signed_identification_candidates,
+        record_snapshot,
+        fisher_distance_sq_to_signed_equality_boundary,
+        safe_fisher_pinv,
+        pruning_move_priority,
+        _as_len_n,
+    )
 
 # ============================================================================
 # Shared helpers
@@ -288,6 +277,14 @@ def prune_zero_only(
 # ============================================================================
 # 3) MAGNITUDE  (naive floor: relative-scale threshold, test-free)
 # ============================================================================
+MAGNITUDE_SKIPS = []
+
+
+def pop_magnitude_skips():
+    """Drain and return the coefficients skipped as non-evaluable."""
+    out = list(MAGNITUDE_SKIPS)
+    MAGNITUDE_SKIPS.clear()
+    return out
 
 
 def prune_magnitude(
@@ -311,13 +308,10 @@ def prune_magnitude(
     returned tuple carries a comparable CV for the ablation table (never used to
     decide a removal).
 
-    A coefficient whose zeroing is not evaluable is SKIPPED, not fatal: if
-    theta_par = 0 is a singular point of the model (sympy zoo/nan/oo) or the
-    refit fails or raises, ``par`` is added to ``blocked`` and the next-smallest
-    coefficient is tried.  ``blocked`` is cleared after every successful
-    removal, since the expression and the MLE have changed.  Termination is
-    guaranteed: each iteration removes a parameter or grows a finite set.
-    This is not a statistical test -- it only checks that the move exists.
+    A coefficient whose zeroing is not evaluable is SKIPPED, not fatal.
+    ``blocked`` holds the coefficients ruled out for the
+    current expression; it is cleared after every successful removal, since the
+    expression and the MLE have both changed by then.
     """
     n_removed = 0
     blocked = set()          # coefficients ruled out for the CURRENT expression
@@ -346,6 +340,8 @@ def prune_magnitude(
             # e.g. par inside log(par*x) or in a denominator: the substituted
             # expression is not a model.  Not a statistical judgement.
             blocked.add(par)
+            MAGNITUDE_SKIPS.append({"param": str(par), "reason": "singular at 0",
+                                    "n_removed_so_far": n_removed})
             if verbose:
                 print(f"[magnitude] {par}=0 is singular; skipping it this cycle.")
             continue
@@ -358,12 +354,17 @@ def prune_magnitude(
         except Exception as exc:
             # lambdify/fit raised rather than returned None: skip and go on.
             blocked.add(par)
+            MAGNITUDE_SKIPS.append({"param": str(par),
+                                    "reason": f"{type(exc).__name__}: {exc}",
+                                    "n_removed_so_far": n_removed})
             if verbose:
                 print(f"[magnitude] refit raised on {par}: {exc}; skipping it.")
             continue
 
         if theta_ref is None:            # cannot fit the reduced model
             blocked.add(par)
+            MAGNITUDE_SKIPS.append({"param": str(par), "reason": "refit failed",
+                                    "n_removed_so_far": n_removed})
             if verbose:
                 print(f"[magnitude] refit failed after zeroing {par}; skipping it.")
             continue
@@ -396,9 +397,120 @@ def prune_magnitude(
         try:
             criterion_value, _ = kfold_cv_mse_for_sympy_model(
                 new_model_sym, new_params, xs, x, y,
-                def_bounds, init_loc, init_scale, return_se=True, n_jobs=1)
+                def_bounds, init_loc, init_scale, return_se=True, n_jobs=1,
+                # reported CV only: each fold starts from the final fit theta_mle plus the usual
+                # random starts, the same protocol as the CV of the CV-gated variants (emergent.py)
+                guess_init=(list(theta_mle) if isinstance(theta_mle, np.ndarray) else None))
         except Exception:
             pass
+
+    return (new_model_sym, new_params, model_func, theta_mle, sigma_noise,
+            jac_funcs, df, criterion_value, second_crit_value, n_removed)
+
+
+# ============================================================================
+# 3b) MAGNITUDE + CV  (magnitude proposal, predictive gate of the CV-gated variants)
+# ============================================================================
+def prune_magnitude_cv(
+    new_model_sym, new_params, model_func, jac_funcs, theta_mle,
+    xs, x, y, sigma_noise, df, def_bounds, init_loc, init_scale,
+    beta, criterion, criterion_value=None, second_crit="BIC", second_crit_value=None,
+    node_states=None, verbose=False, magnitude_frac=0.05, scale="max",
+    selection_tol=1e-2, cv_equiv_k=0.05, history=None, cancel_removable=False,
+    screening_ftol=1e-4, screening_gtol=1e-4, screening_maxiter=500,
+    **kwargs
+):
+    """Ablation of the acceptance rule of ``magnitude``: same proposal, FGP's gate.
+
+    Proposal exactly as ``prune_magnitude``: the single smallest-|theta|
+    coefficient whose |theta| < tau = magnitude_frac * scale(|theta|) of the
+    CURRENT expression. The move theta -> 0 is then realised, refitted and judged
+    by the same code as ``sloppy_only`` (find_saturation_bound with the zero
+    boundary only, select_best_pruning_result, Step-3 tight refit on acceptance):
+    admissible iff the CV risk rises by at most a fraction ``beta`` of the
+    current one. With a single candidate the BIC tie-break has nothing to break.
+
+    A rejected or non-evaluable coefficient is blocked for the current expression
+    and the next smallest one below tau is tried (as ``prune_magnitude`` does for
+    a failed refit); the block list is cleared after every accepted move. Stop
+    when no coefficient is below tau or every one below tau is blocked.
+    Returns the same 10-tuple as the other variants.
+    """
+    n_removed = 0
+    blocked = set()          # coefficients ruled out for the CURRENT expression
+
+    while len(new_params) > 1:
+        theta_dict = {p: float(v) for p, v in zip(new_params, theta_mle)}
+        absvals = {p: abs(theta_dict[p]) for p in new_params}
+        arr = np.array(list(absvals.values()), dtype=float)
+        scale_val = np.std(arr) if scale == "std" else np.max(arr)
+        tau = magnitude_frac * scale_val
+
+        below = [p for p in new_params if absvals[p] < tau and p not in blocked]
+        if not below:
+            break
+        par = min(below, key=lambda p: (absvals[p], str(p)))
+
+        # theta_par = 0 must be a point at which the model is defined (as in prune_magnitude)
+        if new_model_sym.subs({par: sp.Integer(0)}).has(sp.zoo, sp.nan, sp.oo):
+            blocked.add(par)
+            continue
+
+        try:
+            res = find_saturation_bound(
+                par, {"zero": sp.Integer(0)}, new_model_sym, model_func, new_params, theta_mle,
+                xs, x, y, def_bounds, init_loc, init_scale, beta,
+                criterion, sigma_noise=sigma_noise, criterion_value=criterion_value,
+                node_states=node_states, verbose=False,
+                second_crit=second_crit, second_crit_value=second_crit_value,
+                selection_tol=selection_tol,
+                screening_ftol=screening_ftol, screening_gtol=screening_gtol,
+                screening_maxiter=screening_maxiter, n_jobs_cv=1,
+                cv_equiv_k=cv_equiv_k, cancel_removable=cancel_removable,
+            )
+        except Exception as exc:
+            blocked.add(par)
+            if verbose:
+                print(f"[magnitude_cv] {par} -> 0 not evaluable ({exc}); skipping it.")
+            continue
+        cand = _unpack_fsb(res)
+        cand["par"] = par
+
+        best, accept, reason = select_best_pruning_result(
+            [cand], criterion=criterion, beta=beta, sigma_noise=sigma_noise,
+            current_cv=criterion_value, selection_tol=selection_tol,
+            cv_diff_key="diff", secondary_key="sec_diff_value",
+            allow_infeasible_fallback=False, cv_equiv_k=cv_equiv_k,
+        )
+        if not accept or best is None:
+            blocked.add(par)
+            if verbose:
+                print(f"[magnitude_cv] {par} -> 0 rejected (reason={reason}, dCV={cand['diff']:.3g}); next one.")
+            continue
+
+        state = _apply_accept(best, xs, x, y, def_bounds, init_loc, init_scale)
+        new_model_sym, new_params = state["model_sym"], state["params"]
+        theta_mle, sigma_noise = state["theta"], state["sigma"]
+        model_func, jac_funcs = state["model_func"], state["jac_funcs"]
+        criterion_value = best["model_value"]
+        second_crit_value = best["sec_crit_value"]
+        n_removed += 1
+        blocked.clear()   # new expression, new MLE: re-open every coefficient
+        df = _recompute_spectrum(new_params, jac_funcs, theta_mle,
+                                 x, y, sigma_noise, model_func)
+
+        if history is not None:
+            record_snapshot(
+                history, stage="magnitude_cv", action="removed",
+                removed_param=str(par), boundary="zero",
+                model_sym=new_model_sym, params=new_params, theta_mle=theta_mle,
+                sigma_noise=sigma_noise, df=df, x=x, model_func=model_func,
+                criterion=criterion, criterion_value=criterion_value,
+                second_crit=second_crit, second_crit_value=second_crit_value,
+                pruning_mode="magnitude_cv")
+        if verbose:
+            print(f"[magnitude_cv] zeroed {par} (|theta|={absvals[par]:.3g} < tau={tau:.3g}, "
+                  f"dCV={best['diff']:.3g})")
 
     return (new_model_sym, new_params, model_func, theta_mle, sigma_noise,
             jac_funcs, df, criterion_value, second_crit_value, n_removed)
@@ -415,12 +527,12 @@ def _mode_candidate_moves(mode, df, new_params, theta_mle, jac_funcs,
     Wald screens, signed-identification plausibility). Returns a flat list of
     single-boundary moves [(par, name, value), ...] so the caller can rank them
     with its own criterion. Any change here breaks the ablation's single-
-    variable guarantee -- keep in lockstep with the full driver."""
+    variable guarantee -- keep in lockstep with emergent.py."""
     d = df
     n = len(y)
 
-    # ---- pool: threshold the SPECTRUM, nominate representatives, and use the
-    # SAME set for every mode (as in the full driver).
+    # ---- candidate pool: threshold the SPECTRUM, nominate representatives, and
+    # use the SAME set for every mode.
     p_ = len(new_params)
     Jm = np.zeros((n, p_), dtype=float)
     call_args0 = tuple(theta_mle) + tuple(x)
@@ -451,10 +563,10 @@ def _mode_candidate_moves(mode, df, new_params, theta_mle, jac_funcs,
         for jj, jf in enumerate(jac_funcs):
             J[:, jj] = _as_len_n(jf(*call_args), n)
         F_tot = (J.T @ J) / (sigma_noise ** 2 + 1e-12)
-        # Invert once, outside the pair loop.  ``None`` (a Fisher matrix that is
-        # non-finite or that LAPACK cannot invert) scores every pair at +inf, so
-        # no identification move is nominated.
-        Finv_tot = safe_fisher_pinv(F_tot)
+        # invert once, outside the pair loop.  ``None`` (a Fisher
+        # matrix that is non-finite or that LAPACK cannot invert) scores every
+        # pair at +inf, so no identification move is nominated.
+        Finv_tot = safe_fisher_pinv(F_tot, where="ablation/_mode_candidate_moves")
         for pair in signed_identification_candidates(
                 new_params, theta_mle, threshold=ident_threshold):
             d2 = fisher_distance_sq_to_signed_equality_boundary(
@@ -649,7 +761,10 @@ def prune_no_cv_bic(
         try:
             criterion_value, _ = kfold_cv_mse_for_sympy_model(
                 new_model_sym, new_params, xs, x, y,
-                def_bounds, init_loc, init_scale, return_se=True, n_jobs=1)
+                def_bounds, init_loc, init_scale, return_se=True, n_jobs=1,
+                # reported CV only: each fold starts from the final fit theta_mle plus the usual
+                # random starts, the same protocol as the CV of the CV-gated variants (emergent.py)
+                guess_init=(list(theta_mle) if isinstance(theta_mle, np.ndarray) else None))
         except Exception:
             pass
 
@@ -663,4 +778,5 @@ ABLATION_VARIANTS = {
     "zero_only":   prune_zero_only,
     "magnitude":   prune_magnitude,
     "no_cv_bic":   prune_no_cv_bic,
+    "magnitude_cv": prune_magnitude_cv,   # runs only when asked for (--variants)
 }

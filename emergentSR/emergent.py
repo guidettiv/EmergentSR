@@ -1,73 +1,150 @@
 """
-emergentSR.emergent
-===================
+emergent.py
+===========
 
-Fisher-geometry pruning of over-parametrised symbolic-regression models.
-
-Given a fitted symbolic model f(x; theta), the library looks for parameter
-reductions supported by the data and applies them one at a time:
-
-* theta_k -> 0, 1, +inf or -inf   (scalar saturations; infinities are handled
-  through the compactification phi_k = arctan(theta_k)), and
-* theta_i = +/- theta_j            (signed identification).
-
-Candidate moves are nominated from the local Fisher information (numerically
-unidentifiable directions, and Wald-type distances to each boundary), every
-candidate is refitted, and a move is accepted only if the cross-validated MSE
-stays within a tolerance band; BIC is used solely to break ties between moves
-that cross-validation cannot distinguish.  The accepted model is refitted with
-tight tolerances before the next iteration.
+Fisher-geometric pruning (FGP) of symbolic-regression expressions.
 
 Main entry points
 -----------------
-compute_lambdify_and_mle_estimates      multi-start, ridge-continued least squares
+compute_lambdify_and_mle_estimates
+    sympy model -> lambdified model and Jacobian; multistart least-squares fit.
 compute_eigenvecs_eigenvals_and_alignment
-                                        Fisher spectrum + boundary distances
+    Fisher matrix at the fit, its spectrum and the per-parameter table used by the
+    modes (with the unidentifiable set of ``unidentifiable_parameter_set``).
 remove_and_recalibrate_sloppy_parameters
-                                        one pruning mode iterated to exhaustion
-select_best_pruning_result              CV-band acceptance with BIC tie-break
-kfold_cv_mse_for_sympy_model            K-fold CV-MSE of a symbolic model
-create_model                            controlled case studies
-init_pruning_history / record_snapshot  pruning trajectory for plots
-"""
+    one FGP mode (``unidentifiability``, ``zero_compatibility``,
+    ``infinity_compatibility``, ``signed_identifiability``): screen candidate
+    reductions by their Fisher distance, substitute, refit, and accept by the CV gate
+    (tolerance ``beta``) with the BIC tie-break of ``select_best_pruning_result``.
+kfold_cv_mse_for_sympy_model, bic_for_sympy_model
+    acceptance criteria.
+create_model
+    the controlled problems of the synthetic experiments.
 
-import os
-import re
-import warnings
+A Fisher matrix that cannot be inverted (``safe_fisher_pinv`` returns None) gives
+``+inf`` distances to every boundary, so no reduction is proposed from it; the event is
+recorded in ``FISHER_INV_FAILURES`` and in ``df.attrs["fisher_inv_failed"]``.
+"""
 
 import numpy as np
 import pandas as pd
 import sympy as sp
-import matplotlib.pyplot as plt
-from joblib import Parallel, delayed
+from scipy.optimize import minimize
 from scipy.optimize import least_squares
-from scipy.stats import chi2
+from sympy.core import Mul, Add, evaluate
+import matplotlib.pyplot as plt
+import matplotlib.patheffects as pe
 
+from math import exp
+from matplotlib.patches import FancyArrowPatch
+from scipy.stats import chi2
+import re
 try:
     from sympy.printing.printer import PrintMethodNotImplementedError
-except ImportError:  # older SymPy versions
+except ImportError:  # fallback for some versions
     from sympy.printing.codeprinter import PrintMethodNotImplementedError
+from joblib import Parallel, delayed
 
-# Refitting many candidate models on singular / overflowing landscapes produces
-# a flood of harmless floating-point warnings; silence them globally.
+import os
 os.environ["PYTHONWARNINGS"] = "ignore::RuntimeWarning"
+import warnings
 warnings.filterwarnings("ignore")
 warnings.simplefilter("ignore", RuntimeWarning)
+
+import numpy as np
 np.seterr(all="ignore")
 
-# Print full diagnostic tables (verbose mode prints the Fisher spectrum).
-pd.set_option("display.max_columns", None)
-pd.set_option("display.max_rows", None)
-pd.set_option("display.max_colwidth", None)
-pd.set_option("display.width", None)
 
-# Lambdify with a NumPy-compatible absolute value.
+# Show all columns
+
+pd.set_option('display.max_columns', None)      # show all columns
+pd.set_option('display.max_rows', None)         # show all rows
+pd.set_option('display.max_colwidth', None)     # do not truncate column text
+pd.set_option('display.width', None)            # auto-detect the width, no wrapping
+
+from sympy.core import Add, Mul, Pow, evaluate
+
+
+
 LAMBDA_MODULES = [{"Abs": np.abs, "abs": np.abs}, "numpy"]
 
+# Multistart budget of the refits repeated for every candidate move (the main cost of pruning).
+# Each refit tries a warm start (when given), the bound midpoint, zero, and this many random starts,
+# and keeps the best by training SSE. Read at call time. Change them HERE, not from a runner:
+# joblib workers re-import this module, so a value set at run time in the parent is not seen.
+# Defaults reproduce the runs so far; lighter setting: CV_FOLD_RANDOM_STARTS = 0, SCREEN_RANDOM_STARTS = 5.
+CV_FOLD_RANDOM_STARTS = 20   # random starts of each CV fold refit (kfold_cv_mse_for_sympy_model default)
+SCREEN_RANDOM_STARTS = 30    # random starts of each candidate refit in find_saturation_bound
 
-# ============================================================================
-# Utilities for symbolic manipulation
-# ============================================================================
+# Derivatives d model / d C that evaluate to NaN. The usual source is a power with a fitted
+# exponent, x**C, on a row where the input x is exactly 0: d(x**C)/dC = x**C * log(x) gives
+# 0 * (-inf) = NaN in numpy, while its limit for C > 0 is 0. A NaN Jacobian makes the fit fail.
+# True: each derivative function falls back, ONLY on its NaN entries, to the same derivative
+# evaluated with log(0) taken as 0. Finite and +/-inf entries are returned unchanged (bit-identical),
+# and NaN entries of any other origin stay NaN (the fit fails as before). False = previous behaviour.
+JACOBIAN_LOG0_FALLBACK = True
+
+_Log0 = sp.Function("log0")          # log(z) with log(0) taken as 0; used only by the fallback
+
+
+def _log0_numpy(z):
+    z = np.asarray(z, dtype=float)
+    return np.where(z == 0, 0.0, np.log(np.where(z == 0, 1.0, z)))
+
+
+def _with_log0_fallback(jf, j_sym, arg_order):
+    """Wrap the lambdified derivative `jf` of the symbolic derivative `j_sym`: entries that are
+    NaN are replaced by the value of `j_sym` with log(0) = 0, where that value is not NaN; every
+    other entry is returned unchanged."""
+    if not j_sym.has(sp.log):
+        return jf
+    jf0 = sp.lambdify(arg_order, j_sym.replace(sp.log, _Log0),
+                      modules=[{"log0": _log0_numpy}] + LAMBDA_MODULES)
+
+    def g(*args):
+        v = jf(*args)
+        va = np.asarray(v, dtype=float)
+        nan = np.isnan(va)
+        if not nan.any():
+            return v
+        w = np.asarray(jf0(*args), dtype=float)
+        return np.where(nan & ~np.isnan(w), w, va)
+    return g
+
+
+##########################################
+#### UTILITIES FOR SYMBOLIC MANIPULATION
+##########################################
+
+def limit_param_locally_noadd(expr, par, val):
+    # Fast path: nothing to do
+    if not expr.has(par):
+        return expr
+
+    # Atoms: Symbol, Number, Infinity, etc.
+    if expr.is_Atom:
+        return expr
+
+    # Sum: take limits term-wise, keep shape
+    if isinstance(expr, Add):
+        with evaluate(False):
+            return Add(*[limit_param_locally_noadd(a, par, val) for a in expr.args])
+
+    # Product: take limits factor-wise, keep shape
+    if isinstance(expr, Mul):
+        with evaluate(False):
+            return Mul(*[limit_param_locally_noadd(a, par, val) for a in expr.args])
+
+    # Power: handle base/exp separately (only limit parts that depend on `par`)
+    if isinstance(expr, Pow):
+        base = limit_param_locally_noadd(expr.base, par, val) if expr.base.has(par) else expr.base
+        exp  = limit_param_locally_noadd(expr.exp,  par, val) if expr.exp.has(par)  else expr.exp
+        with evaluate(False):
+            return Pow(base, exp)
+
+    # Functions, Piecewise, etc.: ask SymPy for the limit of the whole node
+    # (but only at this node, not above Add/Mul)
+    return sp.limit(expr, par, val)
 
 def _as_len_n(vec, n):
     """Coerce a lambdify output to shape (n,). Scalars/constants get broadcast."""
@@ -123,13 +200,9 @@ def contract_param_only_subtrees(expr, params, xs, theta_map=None):
         s0 + s2/(c*exp(b*x0) + 1)
 
     after imposing a signed-identification constraint.
-
-    Returns
-    -------
-    (new_expr, init_override) where ``init_override`` maps every parameter
-    reused as the representative of a collapsed cluster to the cluster's value
-    at ``theta_map`` (a warm start for the refit).
     """
+    import sympy as sp
+
     params = list(params)
     xs = list(xs)
     P = set(params)
@@ -186,7 +259,7 @@ def contract_param_only_subtrees(expr, params, xs, theta_map=None):
         if not is_param_only(e):
             return False
 
-        # only collapse if all involved parameters are local to this subtree
+        # NEW: only collapse if all involved parameters are local to this subtree
         if not subtree_is_param_local(e, global_counts):
             return False
 
@@ -292,10 +365,280 @@ def contract_param_only_subtrees(expr, params, xs, theta_map=None):
 
     return out, init_override
 
+def push_constants_into_abs(expr, theta_dict, tol=1e-12):
 
-# ============================================================================
-# Fitting and Fisher geometry
-# ============================================================================
+    if expr.is_Atom:
+        return expr
+
+    new_args = [push_constants_into_abs(a, theta_dict, tol) for a in expr.args]
+
+    if isinstance(expr, Mul):
+        abs_terms = [a for a in new_args if isinstance(a, sp.Abs)]
+        other_terms = [a for a in new_args if not isinstance(a, sp.Abs)]
+
+        if len(abs_terms) == 1:
+            abs_term = abs_terms[0]
+            u = abs_term.args[0]
+
+            coeff_val = 1.0
+            symbolic_terms = []
+
+            for t in other_terms:
+                if t.is_Number:
+                    coeff_val *= float(t)
+                    symbolic_terms.append(t) 
+                elif t.is_Symbol and t in theta_dict:
+                    coeff_val *= float(theta_dict[t])
+                    symbolic_terms.append(t)
+                else:
+                    symbolic_terms.append(t)
+
+            if coeff_val > tol:
+                new_inside = sp.Mul(u, *symbolic_terms, evaluate=False)
+                return sp.Abs(new_inside)
+
+            elif coeff_val < -tol:
+                new_inside = sp.Mul(u, *symbolic_terms, evaluate=False)
+                return -sp.Abs(new_inside)
+
+        with evaluate(False):
+            return sp.Mul(*new_args)
+
+    if isinstance(expr, Add):
+        with evaluate(False):
+            return sp.Add(*new_args)
+
+    return expr.func(*new_args)
+
+def _numeric_eval_param_expr(expr, theta_dict):
+    """Evaluate a parameter-only SymPy expression at current theta_dict."""
+    return float(sp.N(expr.subs(theta_dict)))
+
+def reparametrize_param_coeff_blocks(expr, params, xs, theta_dict, prefix="s"):
+    """
+    Replace parameter-only coefficient blocks by fresh symbols, and return:
+      - new expression
+      - updated parameter list
+      - dict of new parameter initial values
+
+    Intended behavior:
+      Abs(C0*C3 + (C3*log(C4)+C5)*(X1**2+log(X3)))
+      -->
+      Abs(s0 + s1*(X1**2+log(X3)))
+
+    with
+      s0 = val(C0*C3)
+      s1 = val(C3*log(C4)+C5)
+
+    Rules:
+      - parameter-only Add/Mul/nontrivial expressions are candidates
+      - bare symbols are NOT replaced
+      - replacement is recursive
+      - identical parameter-only expressions reuse the same fresh symbol
+    """
+    params = list(params)
+    xs = list(xs)
+    P = set(params)
+    X = set(xs)
+
+    replacement_map = {}   # expr -> new symbol
+    init_map = {}          # new symbol -> numeric value
+
+    def is_param_only(e):
+        fs = e.free_symbols
+        return fs.issubset(P) and fs.isdisjoint(X) and len(fs) > 0
+
+    def worthwhile(e):
+        # do not replace bare symbols or pure numbers
+        if e.is_Atom or e.is_Symbol or e.is_Number:
+            return False
+        if not is_param_only(e):
+            return False
+        # must be genuinely composite
+        return True
+
+    def next_symbol(existing_symbols):
+        i = 0
+        while True:
+            s = sp.Symbol(f"{prefix}{i}", real=True)
+            if s not in existing_symbols:
+                return s
+            i += 1
+
+    existing = set(expr.free_symbols) | set(params)
+
+    def transform(node):
+        # if the whole node is a param-only composite, replace it directly
+        if worthwhile(node):
+            if node not in replacement_map:
+                s = next_symbol(existing | set(replacement_map.values()))
+                replacement_map[node] = s
+                init_map[s] = _numeric_eval_param_expr(node, theta_dict)
+            return replacement_map[node]
+
+        if node.is_Atom:
+            return node
+
+        new_args = [transform(a) for a in node.args]
+        return node.func(*new_args)
+
+    new_expr = transform(expr)
+
+    new_params = list(params)
+    for s in replacement_map.values():
+        if s not in new_params:
+            new_params.append(s)
+
+    return new_expr, new_params, init_map, replacement_map
+
+def reparametrize_additive_param_coeffs(expr, params, xs, theta_dict, prefix="s"):
+    """
+    Reparameterize parameter-only coefficient blocks inside additive terms.
+
+    Example:
+        Abs(C0*C3 + C3*C4*X1) + Abs(C2*C8*X5/(X4*sin(sin(C5*X5))) + C8)
+
+    becomes
+        Abs(s0 + s1*X1) + Abs(s2*X5/(X4*sin(sin(C5*X5))) + s3)
+
+    with
+        s0 = val(C0*C3)
+        s1 = val(C3*C4)
+        s2 = val(C2*C8)
+        s3 = val(C8)
+
+    Parameters
+    ----------
+    expr : sympy.Expr
+    params : list[sympy.Symbol]
+    xs : list[sympy.Symbol]
+    theta_dict : dict {Symbol: float}
+        Current MLE values.
+    prefix : str
+        Prefix for emergent parameters.
+
+    Returns
+    -------
+    new_expr : sympy.Expr
+    new_params : list[sympy.Symbol]
+    init_map : dict {new_symbol: float}
+    replacement_map : dict {old_param_expr: new_symbol}
+    """
+    params = list(params)
+    xs = list(xs)
+    P = set(params)
+    X = set(xs)
+
+    replacement_map = {}
+    init_map = {}
+
+    def is_param_only(e):
+        fs = e.free_symbols
+        return fs.issubset(P) and fs.isdisjoint(X)
+
+    def next_symbol(existing_symbols):
+        i = 0
+        while True:
+            s = sp.Symbol(f"{prefix}{i}", real=True)
+            if s not in existing_symbols:
+                return s
+            i += 1
+
+    def eval_param_expr(e):
+        return float(sp.N(e.subs(theta_dict)))
+
+    existing = set(expr.free_symbols) | set(params)
+
+    def get_replacement(coeff_expr):
+        coeff_expr = sp.simplify(coeff_expr)
+        if coeff_expr not in replacement_map:
+            s = next_symbol(existing | set(replacement_map.values()))
+            replacement_map[coeff_expr] = s
+            init_map[s] = eval_param_expr(coeff_expr)
+        return replacement_map[coeff_expr]
+
+    def split_param_coeff(term):
+        """
+        Split term into:
+            term = coeff * basis
+        where coeff is parameter-only and basis is the rest.
+        """
+        if term.is_Number:
+            return term, sp.Integer(1)
+
+        if term.is_Symbol:
+            if term in P:
+                return term, sp.Integer(1)
+            return sp.Integer(1), term
+
+        if isinstance(term, Mul):
+            coeff_factors = []
+            basis_factors = []
+            for f in term.args:
+                if is_param_only(f):
+                    coeff_factors.append(f)
+                else:
+                    basis_factors.append(f)
+
+            coeff = sp.Mul(*coeff_factors) if coeff_factors else sp.Integer(1)
+            basis = sp.Mul(*basis_factors) if basis_factors else sp.Integer(1)
+            return coeff, basis
+
+        if is_param_only(term):
+            return term, sp.Integer(1)
+
+        return sp.Integer(1), term
+
+    def transform(node):
+        if node.is_Atom:
+            return node
+
+        # First recurse
+        new_args = [transform(a) for a in node.args]
+
+        # Rebuild functions like Abs(...), sin(...), etc.
+        rebuilt = node.func(*new_args)
+
+        # The crucial case: inside an Add, replace coefficient blocks term-by-term
+        if isinstance(rebuilt, Add):
+            new_terms = []
+            for term in rebuilt.args:
+                coeff, basis = split_param_coeff(term)
+
+                # Replace parameter-only coefficients if they are nontrivial
+                # We replace:
+                #   - any parameter-only coeff multiplying a nontrivial basis
+                #   - any parameter-only standalone additive term
+                if coeff != 1 and is_param_only(coeff):
+                    new_coeff = get_replacement(coeff)
+                    if basis == 1:
+                        new_term = new_coeff
+                    else:
+                        with evaluate(False):
+                            new_term = sp.Mul(new_coeff, basis)
+                    new_terms.append(new_term)
+                else:
+                    new_terms.append(term)
+
+            with evaluate(False):
+                return sp.Add(*new_terms)
+
+        return rebuilt
+
+    new_expr = transform(expr)
+
+    # Keep only actually used params
+    used_syms = new_expr.free_symbols
+    new_params = [p for p in params if p in used_syms]
+    for s in replacement_map.values():
+        if s in used_syms and s not in new_params:
+            new_params.append(s)
+
+    return new_expr, new_params, init_map, replacement_map
+
+##########################################
+#### PARAMETER AND CURVATURE COMPUTATION
+##########################################
 
 
 def compute_lambdify_and_mle_estimates(
@@ -304,7 +647,8 @@ def compute_lambdify_and_mle_estimates(
     n_starts=30,
     maxiter=5000,
     guess_init=None,
-    ridge_path=(1e-2, 1e-4),
+    ridge_path=(1e-2, 1e-4),#(1e-2, 1e-3, 1e-4, 1e-5),
+    ridge_skip_ratio=0.1,
     final_polish=True,
     polish_ridge=1e-8,
     xtol=1e-10,
@@ -315,16 +659,15 @@ def compute_lambdify_and_mle_estimates(
     return_diagnostics=False,
 ):
     """
-    Stabilized nonlinear least-squares fit of a symbolic model.
+    Stabilized nonlinear fit for symbolic regression models.
 
-      - scipy.optimize.least_squares with method='trf' and analytic Jacobian
-      - penalized residuals [data residuals ; sqrt(ridge)*theta]
+    Main differences from the previous version:
+      - uses scipy.optimize.least_squares with method='trf'
+      - fits penalized residuals: [data residuals ; sqrt(lambda)*theta]
       - continuation over a decreasing ridge path
-      - optional final, nearly unpenalized polish (kept only if it does not
-        worsen SSE or blow up the conditioning of J^T J)
-      - multi-start: warm start (if given), bound midpoint, zero, then
-        ``n_starts`` random starts; the best start is chosen by
-        (SSE, gradient norm, condition number)
+      - optional final nearly-unpenalized polish
+      - multi-start retained, but trust-region is deterministic per start
+      - optionally returns lightweight diagnostics
 
     Parameters
     ----------
@@ -339,10 +682,16 @@ def compute_lambdify_and_mle_estimates(
         Random init parameters.
     n_starts : int
         Number of random starts after deterministic starts.
-    maxiter : int
-        Max function evaluations per least_squares call (max_nfev).
+    max_nfev : int
+        Max function evaluations per least_squares call.
     guess_init : array-like or None
         Warm start candidate.
+    ridge_skip_ratio : float or None
+        For each start theta0: if ridge_path[0] * ||theta0||^2 >= ridge_skip_ratio
+        * ||r(theta0)||^2, the penalised stages are skipped for that start (one
+        unpenalised stage instead). With large constants (e.g. 1e5) the ridge term
+        otherwise dominates the data term and drags a warm start out of its basin.
+        None or 0 restores the old behaviour (ridge path for every start).
     ridge_path : tuple[float]
         Decreasing ridge penalties.
     final_polish : bool
@@ -388,6 +737,8 @@ def compute_lambdify_and_mle_estimates(
     arg_order = tuple(params + xs)
     model_func = sp.lambdify(arg_order, model_sym, modules=LAMBDA_MODULES)
     jac_funcs = [sp.lambdify(arg_order, j, modules=LAMBDA_MODULES) for j in jac_sym]    
+    if JACOBIAN_LOG0_FALLBACK:
+        jac_funcs = [_with_log0_fallback(jf, j, arg_order) for jf, j in zip(jac_funcs, jac_sym)]
 
     def _as_len_n(vec, n):
         arr = np.asarray(vec)
@@ -511,8 +862,21 @@ def compute_lambdify_and_mle_estimates(
         try:
             x_scale = _make_x_scale(theta_cur)
 
+            # Skip the penalised stages when the penalty is not small compared with
+            # the data term at this start (see ridge_skip_ratio); one plain stage instead
+            path = ridge_path
+            if ridge_skip_ratio and len(ridge_path) and ridge_path[0] > 0:
+                try:
+                    r0 = _data_residuals(theta_cur, x, y)
+                    sse0 = float(np.dot(r0, r0))
+                    pen0 = float(ridge_path[0]) * float(np.dot(theta_cur, theta_cur))
+                    if np.isfinite(sse0) and pen0 >= ridge_skip_ratio * sse0:
+                        path = (0.0,)
+                except Exception:
+                    pass
+
             # Continuation over ridge path
-            for ridge in ridge_path:
+            for ridge in path:
                 res = least_squares(
                     fun=lambda th: _penalized_residuals(th, x, y, ridge),
                     x0=theta_cur,
@@ -839,13 +1203,6 @@ def compute_eigenvecs_eigenvals_and_alignment(
 
     This produces a parameter-indexed table, which is more convenient for
     pruning moves such as theta_k -> 0, theta_k -> 1, theta_k -> +/-inf.
-    The per-parameter ``ln(lambda)`` column is descriptive (ordering, plots);
-    the unidentifiable set used for pruning is nominated on the spectrum itself
-    by ``unidentifiable_parameter_set``.
-
-    With ``compute_limits=True`` the table also carries the squared Fisher
-    distances (TOTAL Fisher) to the boundaries theta_k = 0, 1, +inf, -inf in
-    the columns 'zero', 'one', '+inf', '-inf'.
     """
     p = len(params)
     n = len(y)
@@ -920,13 +1277,14 @@ def compute_eigenvecs_eigenvals_and_alignment(
     df = pd.DataFrame(rows)
 
     if compute_limits:
-        # Invert the TOTAL Fisher matrix once for all coordinates.  A failed
-        # inversion returns None, which the distance function turns into +inf
-        # for every boundary, so no move is nominated.  The event is flagged in
-        # df.attrs["fisher_inv_failed"].
+        # invert the TOTAL Fisher matrix ONCE, here, instead of once per
+        # coordinate inside the loop.  A failed inversion returns None, which
+        # the distance function turns into +inf for every boundary, so no move
+        # is nominated and the caller terminates on an empty candidate set.
         outs = []
         F_tot = n * F_emp
-        Finv_tot = safe_fisher_pinv(F_tot)
+        Finv_tot = safe_fisher_pinv(
+            F_tot, where="compute_eigenvecs_eigenvals_and_alignment")
         for k in range(p):
             outs.append(
                 fisher_distances_all_boundaries_for_k(theta_mle, Finv_tot, k))
@@ -1038,30 +1396,47 @@ def fisher_distance_sq_to_infinity_arctan(
 
     return (gap * gap) * (Jkk * Jkk) / denom
 
+# ============================================================================
+# Guarded pseudo-inverse of the Fisher matrix
+# ============================================================================
+FISHER_INV_FAILURES = []
 
-def safe_fisher_pinv(F, rcond: float = 1e-15):
+
+def pop_fisher_inv_failures():
+    """Drain and return the accumulated inversion-failure records."""
+    out = list(FISHER_INV_FAILURES)
+    FISHER_INV_FAILURES.clear()
+    return out
+
+
+def safe_fisher_pinv(F, rcond: float = 1e-15, where: str = ""):
     """Moore-Penrose pseudo-inverse of the Fisher matrix, or ``None``.
 
     Returns ``None`` -- never raises -- when the matrix cannot be inverted,
     either because it holds non-finite entries (the Fisher information does not
     exist at this theta on this design: the Jacobian overflowed) or because
-    LAPACK's SVD failed to converge.  Callers translate ``None`` into an
-    infinite Fisher distance to every boundary: d_F^2 is the evidence that a
-    boundary is NEAR, every consumer tests ``d2 < snr_sq``, so +inf means "no
-    evidence this boundary is reachable" and nothing is nominated.
+    LAPACK's SVD failed to converge.  The caller is expected to translate
+    ``None`` into an infinite Fisher distance to every boundary, i.e. into
+    "propose nothing", rather than into an error.
 
-    For an invertible matrix the result equals ``np.linalg.pinv(F, rcond)``.
-    The inverse is computed once per spectrum by the caller and shared by all
-    distance queries.
+    ``rcond`` is passed through unchanged, so for a matrix that inverts
+    successfully the result is identical to a direct ``np.linalg.pinv`` call.
     """
     F = np.asarray(F, dtype=float)
     if F.size == 0:
         return None
     if not np.all(np.isfinite(F)):
+        FISHER_INV_FAILURES.append(
+            {"where": where, "reason": "non-finite Fisher matrix",
+             "shape": F.shape,
+             "n_nonfinite": int(np.sum(~np.isfinite(F)))})
         return None
     try:
         return np.linalg.pinv(F, rcond=rcond)
-    except np.linalg.LinAlgError:
+    except np.linalg.LinAlgError as exc:
+        FISHER_INV_FAILURES.append(
+            {"where": where, "reason": f"LinAlgError: {exc}",
+             "shape": F.shape})
         return None
 
 
@@ -1084,9 +1459,9 @@ def fisher_distances_all_boundaries_for_k(
       - theta_k -> +inf (via arctan)
       - theta_k -> -inf (via arctan)
 
-    Takes the INVERSE Fisher matrix (see ``safe_fisher_pinv``).  ``Finv=None``
-    signals that the metric could not be inverted and yields ``+inf`` for every
-    boundary, i.e. nothing is nominated.
+    Takes the INVERSE Fisher matrix, already computed by the caller (see
+    ``safe_fisher_pinv``).  ``Finv=None`` signals that the metric could not be
+    inverted and yields ``+inf`` for every boundary, i.e. nothing is nominated.
 
     Returns dict with keys: "zero", "one", "+inf", "-inf".
     """
@@ -1121,9 +1496,9 @@ def fisher_distance_sq_to_signed_equality_boundary(
     Use the inverse of the TOTAL Fisher matrix if you want direct chi-square
     comparability.
 
-    Takes the INVERSE Fisher matrix (see ``safe_fisher_pinv``).  ``Finv=None``
-    yields ``+inf``, i.e. the identification boundary is treated as unreachable
-    and the pair is not nominated.
+    Takes the INVERSE Fisher matrix, already computed by the caller.
+    ``Finv=None`` yields ``+inf``, i.e. the identification boundary is treated
+    as unreachable and the pair is not nominated.
     """
     if sign not in (+1, -1):
         raise ValueError("sign must be +1 or -1.")
@@ -1142,6 +1517,18 @@ def fisher_distance_sq_to_signed_equality_boundary(
 
     num = float(theta_hat[i] - sign * theta_hat[j])
     return (num * num) / denom
+
+
+def fisher_distance_sq_to_signed_equality_boundary_from_F(
+    theta_hat, F, i, j, sign=+1, rcond=1e-15, eps=1e-12
+):
+    """Same distance, from the Fisher MATRIX (inverted here, at every call)."""
+    return fisher_distance_sq_to_signed_equality_boundary(
+        theta_hat,
+        safe_fisher_pinv(F, rcond=rcond,
+                         where="fisher_distance_sq_to_signed_equality_boundary_from_F"),
+        i, j, sign=sign, eps=eps,
+    )
 
 
 def rel_diff(x):
@@ -1194,10 +1581,35 @@ def signed_identification_candidates(params, theta_mle, threshold=0.05):
         })
     return out
 
+def identify_parameter_pair_in_model(model_sym, params, theta_mle, p_keep, p_drop, sign=+1):
+    """
+    Impose the signed identification constraint
 
-# ============================================================================
-# Pruning moves and drivers
-# ============================================================================
+        p_drop = sign * p_keep
+
+    and return:
+      - constrained symbolic model
+      - reduced parameter list
+      - warm-start guess for refit
+    """
+    if sign not in (+1, -1):
+        raise ValueError("sign must be +1 or -1.")
+
+    params = list(params)
+    theta_dict = {p: v for p, v in zip(params, theta_mle)}
+
+    constrained_expr = model_sym.subs({p_drop: sign * p_keep})
+    new_params = [p for p in params if (p != p_drop) and (p in constrained_expr.free_symbols)]
+
+    guess_init = []
+    for p in new_params:
+        guess_init.append(theta_dict.get(p, np.nan))
+
+    return constrained_expr, new_params, guess_init
+
+##########################################
+#### PRUNING HEURISTICS
+##########################################
 
 def cancel_removable_singularities(expr, xs):
     """
@@ -1218,7 +1630,7 @@ def cancel_removable_singularities(expr, xs):
         xset = set(xs)
         new_terms = []
         for t in sp.Add.make_args(expr):
-            # A removable 0/0 is a rational phenomenon.  Running
+            # guard: a removable 0/0 is a rational phenomenon.  Running
             # sp.cancel on a term containing a transcendental function OF AN
             # INPUT VARIABLE cannot help and is occasionally very expensive
             # (observed: minutes on exponential ratios), so skip those terms.
@@ -1244,25 +1656,34 @@ def cancel_removable_singularities(expr, xs):
         return expr
 
 
+def _cv_change(candidate_cv, current_cv):
+    """Change in CV of a candidate move.
+
+    If the current model has no finite CV (a held-out prediction overflowed in
+    some fold), candidate - current is -inf for every finite candidate and the
+    selection discarded it as non-finite, so no move could ever be taken. In that
+    case any finite-CV move is an improvement and moves are ranked by their own CV
+    (select_best_pruning_result then admits every finite candidate)."""
+    if current_cv is not None and not np.isfinite(current_cv):
+        return candidate_cv
+    return candidate_cv - current_cv
+
+
 def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_func, params,
                           theta_mle, xs, x, y, def_bounds, init_loc,
                           init_scale, beta, criterion, sigma_noise=None,
                           criterion_value=None, node_states=None,
                           verbose=False, second_crit='BIC', second_crit_value=None, selection_tol=1e-2,
                           screening_ftol=1e-4, screening_gtol=1e-4, screening_maxiter=500,
-                          n_jobs_cv=1,
-                          cv_equiv_k=1.0, cancel_removable=False):
+                          n_jobs_cv=1, cv_improve_bic_guard=6, cv_not_improve_bic_guard=6.0, cv_equiv_rtol=0.10,
+                          cv_improve_k=1.0, cv_equiv_k=1.0, bic_equiv_tol=1.0, cancel_removable=False):
     """
-    Evaluate every boundary in ``saturation_type_dict`` for ``remove_par``
-    (e.g. 0, 1, +oo, -oo, or a signed identification) by refitting the reduced
-    model and computing its K-fold CV-MSE and secondary criterion, and return
-    the best one according to ``select_best_pruning_result``.
-
-    Only ``criterion='CV'`` is supported; ``second_crit`` is 'BIC' or 'MDL'.
+    Returns the best saturation (0, +oo, -oo) for `remove_par` by re-fitting
+    and comparing function change under the reduced/saturated model.
 
     Screening fits use loose tolerances (screening_ftol/gtol/maxiter) for speed.
     The CV warm start is the saturated model's full-data MLE (theta_k), which is
-    usually much closer to each fold's optimum than the original model's theta.
+    always a better starting point than the original model's theta.
 
     Parameters
     ----------
@@ -1308,11 +1729,13 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
     dict_cv_se = {}          # SE of CV estimate for each saturation candidate
 
     for key, sat_val in saturation_type_dict.items():
-        # Saturate remove_par.  No global sp.cancel() here: for transcendental
-        # or Abs-containing models it merges additive terms into a single
-        # fraction, and for polynomial models it expands factored structures
-        # (e.g. C0*(C1+x)**2), losing interpretable structure.  Removable
-        # singularities are handled by the opt-in ``cancel_removable`` path.
+        # Saturate remove_par.  sp.cancel() has been removed entirely:
+        # for transcendental or Abs-containing models it merged additive
+        # terms into a combined fraction; for polynomial models it expanded
+        # factored structures (e.g. C0*(C1+x)**2 -> expanded form), losing
+        # interpretable structure.  The marginal GCD benefit for pure
+        # rational expressions is not worth these costs; downstream refitting
+        # handles any residual numeric redundancy.
         sat_model_sym = new_model_sym.subs({remove_par: sat_val})
 
         # control parameter-only function proliferation
@@ -1326,7 +1749,7 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
         dict_params[key] = sat_new_params
 
         # Refit with parameter removed/saturated using loose screening tolerances.
-        # Two attempts:
+        # Two-attempt strategy mirrors the original design:
         #   Attempt 1 — warm start from the full-model MLE.  Fast convergence
         #               when the landscape is smooth after saturation.
         #   Attempt 2 — pure random initialisation (guess_init=None).  Escapes
@@ -1342,6 +1765,7 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
             theta_k, sigma_k, f_k, jac_k = compute_lambdify_and_mle_estimates(
                 sat_model_sym, sat_new_params, xs, x, y, def_bounds, init_loc, init_scale,
                 guess_init=guess_init,
+                n_starts=SCREEN_RANDOM_STARTS,
                 ftol=screening_ftol,
                 gtol=screening_gtol,
                 xtol=screening_ftol,
@@ -1353,6 +1777,7 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
             theta_k2, sigma_k2, f_k2, jac_k2 = compute_lambdify_and_mle_estimates(
                 sat_model_sym, sat_new_params, xs, x, y, def_bounds, init_loc, init_scale,
                 guess_init=None,
+                n_starts=SCREEN_RANDOM_STARTS,
                 ftol=screening_ftol,
                 gtol=screening_gtol,
                 xtol=screening_ftol,
@@ -1376,7 +1801,7 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
             if isinstance(theta_k, np.ndarray):
                 if criterion == 'CV':
                     # Use theta_k (saturated model MLE on full data) as CV warm start.
-                    # This is usually closer to each fold's optimum than the original
+                    # This is always closer to each fold's optimum than the original
                     # model's theta, and becomes especially important for misspecified
                     # models where the landscape is irregular.
                     if np.all(np.isfinite(theta_k)):
@@ -1402,7 +1827,7 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
                         xtol=screening_ftol,
                         maxiter=screening_maxiter,
                     )
-                    # --- removable-singularity guard (opt-in, cancel_removable=False by default) ---
+                    # --- removable-singularity guard (opt-in; default off) ---
                     # A saturation can create a removable 0/0 (e.g.
                     # x**2/(g*x**2+p*x)); that makes CV non-finite even though
                     # the cancelled form x/(g*x+p) is well-behaved. Only when the
@@ -1416,7 +1841,8 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
                             _cg = [dict_theta.get(p, np.nan) for p in _cpar]
                             _ct, _cs, _cf, _cj = compute_lambdify_and_mle_estimates(
                                 _cand, _cpar, xs, x, y, def_bounds, init_loc, init_scale,
-                                guess_init=_cg, ftol=screening_ftol, gtol=screening_gtol,
+                                guess_init=_cg, n_starts=SCREEN_RANDOM_STARTS,
+                                ftol=screening_ftol, gtol=screening_gtol,
                                 xtol=screening_ftol, maxiter=screening_maxiter, final_polish=False)
                             if isinstance(_ct, np.ndarray) and np.all(np.isfinite(_ct)):
                                 _ccv, _ccv_se = kfold_cv_mse_for_sympy_model(
@@ -1439,7 +1865,7 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
                     # ---------------------------------------------------------
                     model_values_k = cv_k
                     dict_cv_se[key] = cv_k_se   # store SE for downstream use
-                    delta = model_values_k - current_model_values
+                    delta = _cv_change(model_values_k, current_model_values)
                     
                     if second_crit=='BIC':
                         new_2crit = bic_for_sympy_model(sat_new_params,f_k,theta_k,x,y, beta=1)
@@ -1490,7 +1916,7 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
                             model_values_k = float(np.nanmean(fold_mses))
                             fold_arr = np.array(fold_mses, dtype=float)
                             dict_cv_se[key] = float(np.nanstd(fold_arr, ddof=1) / np.sqrt(len(fold_arr)))
-                            dict_val_diff[key] = model_values_k - current_model_values
+                            dict_val_diff[key] = _cv_change(model_values_k, current_model_values)
                             dict_model_value[key] = model_values_k
 
                             if second_crit=='BIC':
@@ -1609,15 +2035,20 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
         cv_diff_key='diff',
         secondary_key='sec_diff_value',
         allow_infeasible_fallback=False,
+        cv_improve_bic_guard=cv_improve_bic_guard,
+        cv_not_improve_bic_guard=cv_not_improve_bic_guard,
+        cv_equiv_rtol=cv_equiv_rtol,
+        cv_improve_k=cv_improve_k,
         cv_equiv_k=cv_equiv_k,
+        bic_equiv_tol=bic_equiv_tol,
     )
 
-    # At the per-parameter level we only need a representative move for this
-    # parameter; the accept/reject decision is taken later, at the candidate
-    # level, by the driver.  When no boundary is feasible
-    # (allow_infeasible_fallback=False returns None) fall back to the boundary
-    # with the smallest finite Delta-CV; the driver will then reject it.
+    # At the per-parameter level we only need the representative (ranked-best)
+    # move for this parameter; the accept/reject decision is taken later at the
+    # candidate level by the driver. allow_infeasible_fallback=True guarantees a
+    # move is returned even when it would be rejected.
     if best_boundary is None:
+        # Defensive fallback; should rarely happen.
         vals = np.array([dict_val_diff.get(k, np.inf) for k in keys], dtype=float)
         vals = np.where(np.isfinite(vals), vals, np.inf)  # NaN -> inf (infeasible)
         idx = int(np.argmin(vals)) if np.isfinite(vals).any() else 0
@@ -1673,47 +2104,46 @@ def remove_and_recalibrate_sloppy_parameters(
     pruning_mode="unidentifiability",
     history=None,
     stage_name="sloppy",
+    sec_crit_accept_tol=5.9,
     screening_ftol=1e-4,
     screening_gtol=1e-4,
     screening_maxiter=500,
     n_jobs_candidates=1,
+    cv_improve_bic_guard=6.0,
+    cv_not_improve_bic_guard=6.0,
+    cv_equiv_rtol=0.10,
+    cv_improve_k=1.0,
     cv_equiv_k=1.0,
+    bic_equiv_tol=1.0,
     cancel_removable=False,
 ):
     """
-    Apply one pruning mode repeatedly until no candidate move is accepted.
-
-    At every iteration the Fisher spectrum is recomputed and the numerically
-    unidentifiable directions are flagged on the SPECTRUM (absolute floor
-    ``lambda_threshold`` or relative gap ``lambda_gap_threshold`` on ln lambda);
-    their coordinate representatives are nominated by
-    ``unidentifiable_parameter_set``.  All other parameters ("identifiable")
-    form a single pool shared by the three remaining modes, each of which
-    screens it with its own Fisher-distance statistic (d_F^2 < ``snr_sq``).
+    Remove candidate directions according to a specific pruning mode.
 
     pruning_mode:
-      1) 'unidentifiability'
-         candidates: the nominated unidentifiable parameters.
-         moves: theta_k -> 0, 1, +inf, -inf, plus signed-identification
-         moves theta_i = +/- theta_j that pass the Fisher screen and touch a
-         nominated parameter.
+      - 'unidentifiability'
+      - 'zero_compatibility'
+      - 'infinity_compatibility'
+      - 'signed_identifiability'
 
-      2) 'zero_compatibility'
-         candidates: identifiable parameters with d_F^2(theta_k = 0) < snr_sq.
-         moves: theta_k -> 0.
+    Interpretation:
+      1) unidentifiability:
+         select only parameters with ln(lambda) < lambda_threshold.
+         For them, test scalar saturations (0, 1, +/-inf according to MLE sign)
+         and signed-identification moves if compatible.
 
-      3) 'infinity_compatibility'
-         candidates: identifiable parameters whose sign-consistent infinity is
-         within reach (d_F^2 < snr_sq).  moves: theta_k -> sign(theta_k)*inf.
+      2) zero_compatibility:
+         select only parameters with ln(lambda) > lambda_threshold
+         and compatible with zero; test only theta_k -> 0.
 
-      4) 'signed_identifiability'
-         candidates: identifiable parameters in a plausible pair
-         (|theta_i| ~ |theta_j| within ``ident_threshold`` and
-         d_F^2(theta_i = +/- theta_j) < snr_sq).  moves: theta_i = +/- theta_j.
+      3) infinity_compatibility:
+         select only parameters with ln(lambda) > lambda_threshold
+         and compatible with sign-consistent infinity; test only theta_k -> +/-inf.
 
-    Each candidate is evaluated by ``find_saturation_bound``; among the
-    candidates, ``select_best_pruning_result`` picks the move and decides
-    acceptance (CV band, BIC tie-break).
+      4) signed_identifiability:
+         select only parameters with ln(lambda) > lambda_threshold
+         and belonging to plausible signed-identification pairs; test only
+         theta_i = +/- theta_j moves.
 
     Three-step screening strategy
     ------------------------------
@@ -1724,12 +2154,12 @@ def remove_and_recalibrate_sloppy_parameters(
         anyway, so the full maxiter budget is wasted; loose tolerances give
         an equally reliable ranking at a fraction of the cost.
 
-    Step 2 – Optional parallel candidate evaluation:
+    Step 2 – Parallel candidate evaluation:
         If n_jobs_candidates != 1, all candidates are evaluated concurrently
         via joblib.Parallel. Each worker runs its own find_saturation_bound
-        independently (no shared state). CV folds are always evaluated
-        serially inside find_saturation_bound, so joblib workers are never
-        nested.
+        independently (no shared state). When parallel, n_jobs_cv is forced
+        to 1 inside each worker to avoid nested joblib processes saturating
+        all CPUs; the total parallelism budget remains n_jobs_candidates.
 
     Step 3 – High-quality refit of the accepted move:
         Once the best candidate is selected from the screening pass, the
@@ -1745,17 +2175,8 @@ def remove_and_recalibrate_sloppy_parameters(
     screening_maxiter : int
         Max evaluations per least_squares call during screening. Default 500.
     n_jobs_candidates : int
-        Parallelism over candidates (1 = serial, -1 = all CPUs).
-    cancel_removable : bool, default False
-        If True, a saturated candidate whose CV is non-finite is retried after
-        cancelling removable 0/0 singularities term by term (see
-        ``cancel_removable_singularities``).  Off by default.
-
-    Returns
-    -------
-    (new_model_sym, new_params, model_func, theta_mle, sigma_noise,
-     jac_funcs, df, criterion_value, second_crit_value, efficient)
-    where ``efficient`` is True if at least one parameter was removed.
+        Parallelism over candidates. 1 = serial (CV folds stay parallel);
+        -1 = use all CPUs for candidates (CV folds run serially per worker).
     """
     valid_modes = {
         "unidentifiability",
@@ -1776,10 +2197,12 @@ def remove_and_recalibrate_sloppy_parameters(
     n = len(y)
     t = np.arange(n)
     in_pars = len(new_params)
+    c = sec_crit_accept_tol
 
-    # CV folds run serially inside each candidate evaluation (no nested
-    # joblib workers when candidates are parallelised).
-    n_jobs_cv = 1
+    # Step 2: when candidates are parallelised, force CV folds serial per worker
+    # to avoid nested joblib processes; total parallelism stays n_jobs_candidates.
+    if (n_jobs_candidates <= 1):
+        n_jobs_cv = 1
 
     if not verbose:
         plot = False
@@ -1850,15 +2273,20 @@ def remove_and_recalibrate_sloppy_parameters(
                 return None
 
         # ============================================================
-        # 1-2) Signed-identification candidate pairs (TOTAL Fisher F_tot)
+        # 1) Total Fisher for equality-boundary tests
+        #    (already built in step 0 above; kept here as F_tot)
+        # ============================================================
+
+        # ============================================================
+        # 2) Signed-identification candidate pairs
         # ============================================================
         pair_info = signed_identification_candidates(
             new_params, theta_mle, threshold=ident_threshold
         )
 
-        # One inversion for the whole pair loop.  None => every pair scores
-        # +inf and no identification move is proposed.
-        Finv_tot = safe_fisher_pinv(F_tot)
+        # one inversion for the whole pair loop, guarded.  None => every
+        # pair scores +inf and no identification move is proposed.
+        Finv_tot = safe_fisher_pinv(F_tot, where="find_saturation_bound/ident")
 
         plausible_ident_rows = []
         for pair in pair_info:
@@ -1883,7 +2311,7 @@ def remove_and_recalibrate_sloppy_parameters(
                 })
 
         # ============================================================
-        # 3) Build candidate pool according to pruning_mode
+        # 3) Build candidate pool according to pruning_mode (NEW)
         # ============================================================
         if pruning_mode == "unidentifiability":
             candidate_params_curvs = df.loc[
@@ -1974,7 +2402,7 @@ def remove_and_recalibrate_sloppy_parameters(
         if candidate_params_curvs.shape[0] == 0:
             candidate_params_curvs = df.iloc[0:0][['main_param', 'ln(lambda)']].copy()
 
-        # candidates form a set of parameters
+        # NEW: candidates should be a set of parameters
         if candidate_params_curvs.shape[0] > 0:
             candidate_params_curvs = (
                 candidate_params_curvs
@@ -1995,7 +2423,7 @@ def remove_and_recalibrate_sloppy_parameters(
                 print()
 
         # --------------------------------------------------------
-        # 4) Allowed moves for each candidate
+        # 4) Allowed moves for each candidate (NEW)
         # --------------------------------------------------------
         overall_saturation_boundaries = {}
 
@@ -2004,13 +2432,21 @@ def remove_and_recalibrate_sloppy_parameters(
             sign_val = np.sign(theta_dict.get(par, 0.0))
 
             if pruning_mode == "unidentifiability":
-                # no Fisher-distance screen in this mode (the metric is
-                # degenerate along these directions): test all canonical
-                # boundaries, both infinities regardless of the MLE sign
+                # in this mode we do not rely on scalar SNR compatibility;
+                # we test the canonical boundary hypotheses directly
                 saturation_type_dict['zero'] = sp.Integer(0)
+                #if curv < lambda_threshold:
                 saturation_type_dict['one'] = sp.Integer(1)
-                saturation_type_dict['+inf'] = +sp.oo
-                saturation_type_dict['-inf'] = -sp.oo
+
+                if sign_val > 0:
+                    saturation_type_dict['+inf'] = +sp.oo
+                    saturation_type_dict['-inf'] = -sp.oo ##
+                elif sign_val < 0:
+                    saturation_type_dict['+inf'] = +sp.oo
+                    saturation_type_dict['-inf'] = -sp.oo
+                else:
+                    saturation_type_dict['+inf'] = +sp.oo
+                    saturation_type_dict['-inf'] = -sp.oo
 
             elif pruning_mode == "zero_compatibility":
                 saturation_type_dict['zero'] = sp.Integer(0)
@@ -2065,7 +2501,12 @@ def remove_and_recalibrate_sloppy_parameters(
                 screening_gtol=screening_gtol,
                 screening_maxiter=screening_maxiter,
                 n_jobs_cv=n_jobs_cv,
+                cv_improve_bic_guard=cv_improve_bic_guard,
+                cv_not_improve_bic_guard=cv_not_improve_bic_guard,
+                cv_equiv_rtol=cv_equiv_rtol,
+                cv_improve_k=cv_improve_k,
                 cv_equiv_k=cv_equiv_k,
+                bic_equiv_tol=bic_equiv_tol,
                 cancel_removable=cancel_removable,
             )
             return {
@@ -2114,9 +2555,9 @@ def remove_and_recalibrate_sloppy_parameters(
                     if verbose:
                         print(f'candidate {r["par"]} : delta {str(second_crit).lower()} {r["sec_diff_value"]}')
 
-                # select_best_pruning_result owns the accept/reject decision.
-                # It returns the chosen candidate, an accept flag, and a reason
-                # string naming the rule that fired.
+                # select_best_pruning_result owns the full accept/reject
+                # decision; the driver does not re-derive acceptance. It returns the chosen candidate, an
+                # accept flag, and a reason string naming the node that fired.
                 best_result, accept_change, select_reason = select_best_pruning_result(
                     candidate_results,
                     criterion=criterion,
@@ -2127,7 +2568,12 @@ def remove_and_recalibrate_sloppy_parameters(
                     cv_diff_key='diff',
                     secondary_key='sec_diff_value',
                     allow_infeasible_fallback=False,
+                    cv_improve_bic_guard=cv_improve_bic_guard,
+                    cv_not_improve_bic_guard=cv_not_improve_bic_guard,
+                    cv_equiv_rtol=cv_equiv_rtol,
+                    cv_improve_k=cv_improve_k,
                     cv_equiv_k=cv_equiv_k,
+                    bic_equiv_tol=bic_equiv_tol,
                 )
 
                 if best_result is not None:
@@ -2175,7 +2621,7 @@ def remove_and_recalibrate_sloppy_parameters(
                         accepted_model_sym, accepted_params, xs, x, y,
                         def_bounds, init_loc, init_scale,
                         guess_init=guess_refined,
-                        # tight defaults (ftol=gtol=1e-10, maxiter=5000)
+                        # tight defaults are used (ftol=1e-10, gtol=1e-10, maxiter=5000)
                     )
 
                 if theta_refined is not None:
@@ -2251,7 +2697,6 @@ def remove_and_recalibrate_sloppy_parameters(
         jac_funcs, df, criterion_value, second_crit_value, efficient
     )
 
-
 def pruning_move_priority(lim):
     """
     Lower value = preferred pruning move.
@@ -2286,13 +2731,18 @@ def select_best_pruning_result(
     cv_diff_key='diff',
     secondary_key='sec_diff_value',
     allow_infeasible_fallback=True,
+    cv_improve_bic_guard=6.0,
+    cv_not_improve_bic_guard=6.0,
+    cv_equiv_rtol=0.10,
+    cv_improve_k=1.0,
     cv_equiv_k=1.0,
+    bic_equiv_tol=1.0,
     eps=1e-12,
 ):
     """
     Select the best pruning move and decide whether to accept it.
 
-    Decision rule: CV primary, BIC secondary. The same
+    Implements the locked decision tree (CV primary, BIC secondary). The same
     rule is used at both levels: choosing among boundary moves for a single
     parameter (inside ``find_saturation_bound``) and choosing among candidate
     parameters (inside the driver loop). Only the caller's value of
@@ -2319,9 +2769,11 @@ def select_best_pruning_result(
                     (str(par), str(lim)) for deterministic reproducibility.
 
     BIC enters ONLY at step ② to rank predictively-equivalent, individually-
-    regular reduced models; it never decides admissibility (step ①).
-    ``cv_se`` is floored to ``eps`` so a degenerate fold spread cannot collapse
-    the tie band.
+    regular reduced models; it never decides admissibility (step ①). The
+    arguments cv_improve_bic_guard, cv_not_improve_bic_guard, bic_equiv_tol,
+    cv_improve_k, cv_equiv_rtol are retained for signature compatibility but are
+    NOT used. ``cv_se`` is floored to ``eps`` so a degenerate fold spread cannot
+    collapse the tie band.
 
     Returns
     -------
@@ -2380,6 +2832,10 @@ def select_best_pruning_result(
     # (training-MSE units) only if current_cv is unavailable/non-finite.
     if current_cv is not None and np.isfinite(current_cv):
         tol_cv = beta * current_cv
+    elif current_cv is not None:
+        # the current model has no finite CV: every finite-CV move is admissible
+        # (its 'diff' is then the candidate's own CV, see _cv_change)
+        tol_cv = np.inf
     else:
         tol_cv = beta * (sigma_noise ** 2)
     feasible = [r for r in finite if _cv(r) <= tol_cv]
@@ -2420,9 +2876,9 @@ def select_best_pruning_result(
         'cv_min',
     )
 
-# ============================================================================
-# Model-selection criteria
-# ============================================================================
+##########################################
+#### MODEL SELECTION CRITERIA UTILITIES
+##########################################
  
 def mse_nll_from_data(y, yhat,beta=1.):
     # Gaussian NLL up to constants: n/2 * (1 + log(MSE))
@@ -2565,11 +3021,10 @@ def bic_for_sympy_model(params,
     model_func,  theta_mle, x, y, beta=1
 ):
     """
-    Gaussian BIC of a fitted model:
-
-        BIC = 2 * NLL + p * ln(n * beta),   NLL = beta * n/2 * (1 + ln(2 pi MSE)).
-
-    With beta = 1 this is n (1 + ln(2 pi MSE)) + p ln n.
+    Returns MDL per sample, using:
+      NLL = n/2 * (1 + log(MSE)),
+      structure = tree complexity from expr,
+      param term via diagonal Fisher-like approx.
     """
     n = len(y)
     p = len(params)
@@ -2582,6 +3037,7 @@ def bic_for_sympy_model(params,
     _, nll = mse_nll_from_data(y, yhat, beta=beta)
     bic = 2 * nll + len(params)*np.log(n*beta)
     return bic
+
 
 
 def _slice_inputs(x, idx):
@@ -2628,6 +3084,9 @@ def _single_cv_fold_mse(
         call_args = tuple(theta_k) + tuple(x_val)
         yhat = f_k(*call_args)
         yhat = np.asarray(yhat, dtype=float).ravel()
+        if yhat.size == 1:
+            # constant model (e.g. "C0"): lambdify returns a scalar -> broadcast it
+            yhat = np.full(len(y_val), yhat[0])
 
         if (len(yhat) != len(y_val)) or (not np.all(np.isfinite(yhat))):
             return np.inf, False
@@ -2644,7 +3103,7 @@ def kfold_cv_mse_for_sympy_model(
     model_sym, params, xs, x, y,
     def_bounds, init_loc, init_scale,
     K=8, seed=0,
-    n_starts=20, maxiter=5000,
+    n_starts=None, maxiter=5000,
     guess_init=None,
     return_se=True,
     verbose=False,
@@ -2654,6 +3113,8 @@ def kfold_cv_mse_for_sympy_model(
     gtol=1e-10,
     xtol=1e-10,
 ):
+    if n_starts is None:                  # random starts per fold: module setting (default 20)
+        n_starts = CV_FOLD_RANDOM_STARTS
     y = np.asarray(y)
     n = len(y)
 
@@ -2710,39 +3171,17 @@ def kfold_cv_mse_for_sympy_model(
     return cv_mean, cv_se
 
 
-# ============================================================================
-# Controlled case studies
-# ============================================================================
+##########################################
+#### MODEL DEFINITION AND PLOTS 
+##########################################
 
 def create_model(model,n,real_sigma_noise):
-    """
-    Controlled case studies: an over-parametrised symbolic model and noisy data
-    generated from a known (simpler) truth.
-
-    Parameters
-    ----------
-    model : str
-        One of 'nested', 'perturbative', 'multidimensional',
-        'near_alias_fourier', 'bessel', 'rational_gauge',
-        'competing_saturations', 'separable_2d', 'buried_transcendentals',
-        'tanh_gauge'.
-    n : int
-        Number of samples.
-    real_sigma_noise : float
-        Standard deviation of the additive Gaussian noise.
-
-    Returns
-    -------
-    x : list[np.ndarray]       one array per input variable
-    y : np.ndarray             noisy targets
-    model_sym : sympy.Expr     over-parametrised model to be pruned
-    xs : list[sympy.Symbol]    input symbols
-    params : list[sympy.Symbol]
-    f_true : sympy.Expr        data-generating function
-    y_true : np.ndarray        noiseless targets
-    """
     if model=='nested':
-        # truth: 2 sin(1.5 x) + 0.7 x^2, embedded in an 8-parameter model
+        
+        # 1) Define true data-generating parameters (6 params, true uses 3: a,b,c)
+        
+        # Generate x and y data
+        
         x = [np.linspace(1e-4, 5, n)]  # small input range -> x^2 and x^3 may be less informative -> can create sloppiness
         is_positive = [(xi>0).all() for xi in x]
 
@@ -2951,9 +3390,14 @@ def create_model(model,n,real_sigma_noise):
         #     exp(theta2 x)      -> 0        via theta2 -> -inf   (x>0)
         #     1/(1+exp(theta3 x))-> 0        via theta3 -> +inf   (x>0)
         # A theta->0 move on those internal parameters gives exp(0)=1 and
-        # 1/(1+1)=1/2 respectively -- non-zero constant residuals that (with no
-        # free constant in the model) worsen the fit and are rejected, so a
-        # zero-only pruner cannot remove these terms.
+        # 1/(1+1)=1/2 respectively -- non-zero constant RESIDUALS that (with no
+        # free constant in the model) worsen the fit and are rejected. Hence
+        # zero_only CANNOT remove these terms and leaves them buried in the
+        # recovered expression; only the full method's +/-inf move recovers the
+        # clean polynomial truth. (Verified: zero_only's recovered model still
+        # contains exp(theta2 x) and 1/(1+exp(theta3 x)); full removes them via
+        # the inf move. Clean single-run recovery benefits from full-fidelity
+        # fitting, n_starts>=30.)
         x = [np.linspace(0.05, 5.0, n)]
         xs = [sp.Symbol("x1", positive=True)]
         params = [sp.Symbol(f"theta{i}", real=True) for i in range(7)]
@@ -2970,15 +3414,13 @@ def create_model(model,n,real_sigma_noise):
         y = y_true + np.random.normal(0, real_sigma_noise, size=n)
  
     elif model == "tanh_gauge":
-        # ---- targeted move: signed identification theta_i = +/- theta_j ----
-        # theta0*(exp(theta1 x) - exp(theta2 x)) / (exp(theta3 x) + exp(theta4 x))
-        # is invariant under theta_{1..4} -> theta_{1..4} + c (multiply numerator
-        # and denominator by exp(c x)): a one-dimensional gauge.  At the truth,
-        # 1.2*tanh(2x) = 1.2*(e^{2x} - e^{-2x})/(e^{2x} + e^{-2x}), i.e.
-        # theta1 = theta3 ~ 2 and theta2 = theta4 ~ -2, so the term reduces to
-        # theta0*tanh(theta1 x) through signed identifications.  The true
-        # frequency (2.0) is far enough from 1 that a theta->1 move does not
-        # pre-empt them.
+        # ---- targeted move: signed identification theta_i = -theta_j ----
+        # (exp(a x) - exp(b x)) / (exp(a x) + exp(b x)) == tanh(((a-b)/2) x): it
+        # depends ONLY on (a-b); the sum (a+b) is a pure gauge direction
+        # (unidentified). Fixing the gauge via theta2 = -theta1 removes one
+        # parameter and yields theta0*tanh(theta1 x). True frequency is 2.0 (NOT
+        # near 1) so theta1 ~ 2, theta2 ~ -2: a clean signed-id pair, and far
+        # enough from 1 that a theta->1 move does not pre-empt it.
         x = [np.linspace(-3.0, 3.0, n)]
         xs = [sp.Symbol("x1", real=True)]
         params = [sp.Symbol(f"theta{i}", real=True) for i in range(9)]
@@ -2986,9 +3428,11 @@ def create_model(model,n,real_sigma_noise):
         f_true = 1.2 * sp.tanh(2.0 * xs[0])
         y_true = 1.2 * np.tanh(2.0 * x[0])
  
-        # The remaining terms (constant, linear, quadratic, oscillation) are
-        # theta->0 distractors; a free constant is harmless here since it cannot
-        # absorb the frequency gauge.
+        # theta0*(exp(theta1 x)-exp(theta2 x))/(exp(theta1 x)+exp(theta2 x)) is the
+        # gauge term (only theta1-theta2 identified -> needs signed id). The rest
+        # (constant, linear, quadratic, cubic, oscillation) are theta->0
+        # distractors; a free constant is harmless here since it cannot absorb the
+        # frequency gauge.
         num = sp.exp(params[1] * xs[0]) - sp.exp(params[2] * xs[0])
         den = sp.exp(params[3] * xs[0]) + sp.exp(params[4] * xs[0])
         model_sym = (params[0] * num / den
@@ -2999,28 +3443,89 @@ def create_model(model,n,real_sigma_noise):
         y = y_true + np.random.normal(0, real_sigma_noise, size=n)
  
     else:
-        raise ValueError(f"unknown model {model!r}")
+        raise ValueError(f"unknown extra model {model!r}")
  
  
     return x,y,model_sym,xs,params,f_true, y_true
 
-# ============================================================================
-# Pruning history
-# ============================================================================
+##########################################
+#### PLOTS
+##########################################
 
+def curvature_alignment_plot(df):
+    xl='|beta|'
+    yl='curvature'
+    xvals=np.log(np.abs(df[xl]))
+    yvals=np.log(np.abs(df[yl]))
+    labs=df['main_param']
+    fig, ax = plt.subplots(1, 1, figsize=(4, 3))
+
+    ax.set_xlabel(xl)
+    ax.set_ylabel(yl)
+    ax.scatter(xvals,yvals)
+    for x, y, lab in zip(xvals, yvals, labs):
+        ax.annotate(
+            str(lab), (x, y),
+            textcoords="offset points", xytext=(4, 4), ha="left", va="bottom",
+            fontsize=6,
+            path_effects=[pe.withStroke(linewidth=2, foreground="white")]  # improves readability
+        )
+    plt.show()
+
+    xl='|beta|'
+    yl='ln(lambda)'
+    xvals=np.log(np.abs(df[xl]))
+    yvals=df[yl]
+    labs=df['main_param']
+    fig, ax = plt.subplots(1, 1, figsize=(4, 3))
+    ax.scatter(xvals,yvals)
+    ax.set_xlabel(xl)
+    ax.set_ylabel(yl)
+    for x, y, lab in zip(xvals, yvals, labs):
+        ax.annotate(
+            str(lab), (x, y),
+            textcoords="offset points", xytext=(4, 4), ha="left", va="bottom",
+            fontsize=6,
+            path_effects=[pe.withStroke(linewidth=2, foreground="white")]  # improves readability
+        )
+    plt.show()
+
+    xl='ln(lambda)'
+    yl='curvature'
+    xvals=df[xl]
+    yvals=np.log(np.abs(df[yl]))
+    labs=df['main_param']
+    fig, ax = plt.subplots(1, 1, figsize=(4, 3))
+    ax.set_xlabel(xl)
+    ax.set_ylabel(yl)
+    ax.scatter(xvals,yvals)
+    for x, y, lab in zip(xvals, yvals, labs):
+        ax.annotate(
+            str(lab), (x+np.random.normal(0,0.5), y+np.random.normal(0,0.5)),
+            textcoords="offset points", xytext=(4, 4), ha="left", va="bottom",
+            fontsize=6,
+            path_effects=[pe.withStroke(linewidth=2, foreground="white")]  # improves readability
+        )
+    plt.show()
+
+# ------------------------------------------------------------
+# 0) Minimal history recorder
+# ------------------------------------------------------------
 def init_pruning_history():
     """
-    Return an empty pruning history (a list of snapshot dicts).
-
-    Each snapshot written by ``record_snapshot`` stores:
-      - step (int), stage (str), action (str: "start", "removed", ...)
-      - removed_param (str or None), boundary (str or None: "zero", "one",
-        "+inf", "-inf" or a signed identification "a=1b" / "a=-1b")
-      - criterion / criterion_value, second_crit / second_crit_value
-      - pruning_mode (str or None)
-      - model_sym, params, theta_mle, sigma_noise
-      - df (Fisher-spectrum table: ln(lambda), main_param, boundary distances)
-      - yhat (predictions on the training design, or None)
+    History is a list of dict snapshots.
+    Each snapshot should at least store:
+      - step (int)
+      - stage (str): "init", "sloppy", "stiff"
+      - action (str): e.g. "removed", "stop"
+      - removed_param (str or sympy.Symbol or None)
+      - boundary (str or None): "zero", "one", "+inf", "-inf"
+      - model_sym (sympy.Expr)
+      - params (list[sympy.Symbol])
+      - theta_mle (np.ndarray)
+      - sigma_noise (float)
+      - df (pd.DataFrame)  (must contain ln(lambda), main_param, and boundary distances columns if you want plots (2),(5))
+      - yhat (np.ndarray)  (optional but recommended for plot (3))
     """
     return []
 
@@ -3042,11 +3547,10 @@ def record_snapshot(
     criterion_value=None,
     second_crit=None,
     second_crit_value=None,
-    pruning_mode=None,
+    pruning_mode=None,   # NEW
 ):
     """
-    Append one snapshot to ``history``.  ``yhat`` is computed on the current
-    design ``x`` when ``model_func`` and ``theta_mle`` are available.
+    Records one snapshot. Computes yhat on the CURRENT design (x) if model_func+theta are available.
     """
     step = len(history)
 
@@ -3068,7 +3572,7 @@ def record_snapshot(
         "criterion_value": criterion_value,
         "second_crit": second_crit,
         "second_crit_value": second_crit_value,
-        "pruning_mode": pruning_mode,
+        "pruning_mode": pruning_mode,   # NEW
         "model_sym": model_sym,
         "params": list(params) if params is not None else None,
         "theta_mle": None if theta_mle is None else np.asarray(theta_mle, dtype=float).copy(),
@@ -3076,3 +3580,565 @@ def record_snapshot(
         "df": df.copy() if isinstance(df, pd.DataFrame) else None,
         "yhat": yhat,
     })
+
+# ------------------------------------------------------------
+# 1) Spectrum waterfall across pruning steps
+# ------------------------------------------------------------
+
+def plot_spectrum_waterfall(
+    history,
+    *,
+    alpha=0.35,
+    linewidth=1.2,
+    label_points=True,
+    label_every=1,
+    max_labels_per_curve=30,
+    fontsize=7,
+    save=False,
+    namefile='file',
+    figsize=(7, 3)
+):
+    """
+    Waterfall of ln(lambda) over steps, with a legend and point labels = main_param.
+
+    Requirements per snapshot:
+      - snap["df"] is a DataFrame with columns: "ln(lambda)", "main_param"
+
+    Notes:
+      - If there are many modes/steps, labels can get messy.
+        Use label_every>1 and/or max_labels_per_curve to thin them.
+    """
+    fig, ax = plt.subplots(1, 1, figsize=figsize)
+
+    lines = []
+    labels = []
+
+    for t, snap in enumerate(history):
+        df = snap.get("df", None)
+        if not isinstance(df, pd.DataFrame):
+            continue
+        if "ln(lambda)" not in df.columns or "main_param" not in df.columns:
+            continue
+
+        vals = np.asarray(df["ln(lambda)"], dtype=float)
+        mode_idx = np.arange(len(vals))
+
+        stage = snap.get("stage", "?")
+        action = snap.get("action", "")
+        removed = snap.get("removed_param", None)
+        boundary = snap.get("boundary", None)
+
+        # Legend label (compact but informative)
+        leg = f"{t}" #:{stage}"
+        if action:
+            leg += f":"
+        if removed is not None:
+            leg += f" {removed}"+r'$\rightarrow$'+f"{boundary}"
+
+        (ln,) = ax.plot(mode_idx, vals, alpha=alpha, linewidth=linewidth)
+        lines.append(ln)
+        labels.append(leg)
+
+        # --- point labels: main_param per eigenvector ---
+        if label_points:
+            main_params = df["main_param"].astype(str).to_list()
+
+            # Thin labels if too many
+            idxs = list(range(0, len(vals), max(1, int(label_every))))
+            if len(idxs) > max_labels_per_curve:
+                # keep evenly spaced subset
+                keep = np.linspace(0, len(idxs)-1, max_labels_per_curve).astype(int)
+                idxs = [idxs[k] for k in keep]
+
+            for i in idxs:
+                ax.text(
+                    mode_idx[i],
+                    vals[i],
+                    main_params[i],
+                    fontsize=fontsize,
+                    alpha=min(1.0, alpha + 0.2),
+                    ha="left",
+                    va="bottom",
+                )
+
+    ax.set_xlabel("mode index i (increasing λ)")
+    ax.set_ylabel(r"$\ln(\lambda_i)$")
+    ax.grid(True, linestyle=":", linewidth=0.6, alpha=0.7)
+    #ax.set_title("Fisher spectrum waterfall across pruning steps")
+
+    # Legend outside to avoid covering curves
+    if lines:
+        ax.legend(lines, labels, fontsize=8, frameon=False, loc="lower right")
+
+    plt.tight_layout()
+    if save:
+        plt.savefig(namefile+'.pdf', bbox_inches='tight')
+    plt.show()
+
+
+
+# ------------------------------------------------------------
+# 2) Boundary distance heatmap across steps
+# ------------------------------------------------------------
+
+def plot_boundary_distance_heatmap(
+    history,
+    use_log=False,
+    text=True,
+    show_value=False,
+    snr_threshold=16.0,
+    snr_ceil=50.0,
+    cmap=None,
+    na_metric_col="ln(lambda)",
+    na_metric_thresh=-10.0,
+    save=False,
+    namefile='file',
+    figsize=(7, 3)
+):
+    """
+    Heatmap across pruning snapshots.
+
+    IMPORTANT DISPLAY LOGIC:
+    The rendering of snapshot t is determined by the pruning_mode of snapshot t+1,
+    i.e. by the operation subsequently applied to that snapshot.
+
+    Rules for snapshot t:
+      - if the next step uses unidentifiability:
+          display SNR = 0 and [NA]
+      - if the next step uses zero_compatibility:
+          keep only zero-bound SNR
+      - if the next step uses infinity_compatibility:
+          keep only sign-consistent infinity-bound SNR
+      - if the next step uses signed_identifiability:
+          display SNR = 0 and [NA]
+
+    Override:
+      - if na_metric_col < na_metric_thresh at that row, display SNR = 0 and [NA] in red
+
+    For signed-identifiability rows without low-lambda override, [NA] is white.
+    """
+    mats = []
+    annos = []
+    color_flags = []   # None / "red" / "white"
+    step_labels = []
+
+    n_hist = len(history)
+
+    for t in range(len(history) - 1):
+        snap = history[t]
+        df = snap.get("df", None)
+        theta_mle = snap.get("theta_mle", None)
+        params = snap.get("params", None)
+
+        if not isinstance(df, pd.DataFrame):
+            continue
+        if "ln(lambda)" not in df.columns or "main_param" not in df.columns:
+            continue
+
+        # determine which operation is applied NEXT
+        if t + 1 < n_hist:
+            next_mode = history[t + 1].get("pruning_mode", None)
+        else:
+            next_mode = None
+
+        dff = df.sort_values("ln(lambda)", ascending=True).reset_index(drop=True)
+
+        theta_dict = {}
+        if params is not None and theta_mle is not None:
+            try:
+                theta_dict = {p: float(v) for p, v in zip(params, theta_mle)}
+            except Exception:
+                theta_dict = {}
+
+        snr_vec = []
+        anno_vec = []
+        flag_vec = []
+
+        for i in range(len(dff)):
+            par = dff.loc[i, "main_param"]
+            par_str = str(par)
+
+            # low-lambda / low-metric override
+            if na_metric_col in dff.columns and pd.notnull(dff.loc[i, na_metric_col]):
+                na_metric_val = float(dff.loc[i, na_metric_col])
+            else:
+                na_metric_val = np.nan
+
+            low_metric = np.isfinite(na_metric_val) and (na_metric_val < na_metric_thresh)
+
+            snr_display = np.nan
+            cell = par_str
+            flag = None
+
+            # --------------------------------------------------
+            # Global override: small ln(lambda) => NA in red
+            # --------------------------------------------------
+            if low_metric:
+                snr_display = 0.0
+                if text:
+                    cell = f"{par_str}\n[NA]"
+                    if show_value:
+                        cell += f"\n(snr=0)"
+                flag = "red"
+
+            # --------------------------------------------------
+            # Otherwise: use NEXT STEP MODE
+            # --------------------------------------------------
+            elif next_mode == "unidentifiability":
+                snr_display = 0.0
+                if text:
+                    cell = f"{par_str}\n[NA]"
+                    if show_value:
+                        cell += f"\n(snr=0)"
+
+            elif next_mode == "zero_compatibility":
+                sval = np.nan
+                if "zero" in dff.columns and pd.notnull(dff.loc[i, "zero"]):
+                    sval = float(dff.loc[i, "zero"])
+                    sval = min(max(sval, 0.0), snr_ceil)
+
+                snr_display = sval
+                if text:
+                    compat_str = "0" if np.isfinite(sval) and (sval < snr_threshold) else r"$\varnothing$"
+                    cell = f"{par_str}\n[{compat_str}]"
+                    if show_value and np.isfinite(snr_display):
+                        cell += f"\n(snr={snr_display:.2g})"
+
+            elif next_mode == "infinity_compatibility":
+                sign_val = theta_dict.get(par, 0.0)
+
+                chosen_col = None
+                chosen_lab = None
+                if sign_val > 0:
+                    chosen_col = "+inf"
+                    chosen_lab = "+∞"
+                elif sign_val < 0:
+                    chosen_col = "-inf"
+                    chosen_lab = "-∞"
+
+                sval = np.nan
+                if chosen_col is not None and chosen_col in dff.columns and pd.notnull(dff.loc[i, chosen_col]):
+                    sval = float(dff.loc[i, chosen_col])
+                    sval = min(max(sval, 0.0), snr_ceil)
+
+                snr_display = sval
+                if text:
+                    compat_str = chosen_lab if (chosen_lab is not None and np.isfinite(sval) and sval < snr_threshold) else r"$\varnothing$"
+                    cell = f"{par_str}\n[{compat_str}]"
+                    if show_value and np.isfinite(snr_display):
+                        cell += f"\n(snr={snr_display:.2g})"
+
+            elif next_mode == "signed_identifiability":
+                snr_display = 0.0
+                if text:
+                    cell = f"{par_str}\n[NA]"
+                    if show_value:
+                        cell += f"\n(snr=0)"
+                flag = "white"
+
+            else:
+                # fallback for final snapshot or missing next mode:
+                # just show parameter name, no limits
+                snr_display = 0.0
+                if text:
+                    cell = par_str
+                    if show_value:
+                        cell += f"\n(snr=0)"
+
+            snr_vec.append(snr_display)
+            anno_vec.append(cell)
+            flag_vec.append(flag)
+
+        mats.append(np.asarray(snr_vec, dtype=float))
+        annos.append(anno_vec)
+        color_flags.append(flag_vec)
+
+        lbl = f"{t}"
+        if t + 1 < n_hist:
+            lbl += f" → {next_mode}"
+        step_labels.append(lbl)
+
+    if len(mats) == 0:
+        print("No usable snapshots found.")
+        return
+
+    max_m = max(len(v) for v in mats)
+    A = np.full((len(mats), max_m), np.nan, dtype=float)
+    TXT = [["" for _ in range(max_m)] for __ in range(len(mats))]
+    FLAG = [[None for _ in range(max_m)] for __ in range(len(mats))]
+
+    for r, (v, arow, frow) in enumerate(zip(mats, annos, color_flags)):
+        A[r, :len(v)] = v
+        for c in range(len(arow)):
+            TXT[r][c] = arow[c]
+            FLAG[r][c] = frow[c]
+
+    if use_log:
+        A_plot = np.log1p(A)
+        cbar_label = r"$\log(1+\mathrm{snr})$"
+    else:
+        A_plot = A
+        cbar_label = r"$\mathrm{snr}$"
+
+    fig, ax = plt.subplots(1, 1, figsize=figsize)
+    im = ax.imshow(A_plot, aspect="auto", interpolation="nearest", cmap=cmap)
+
+    ax.set_xlabel("mode index (increasing λ)")
+    ax.set_ylabel("step index")
+    ax.set_yticks(np.arange(len(step_labels)))
+    ax.set_yticklabels(step_labels)
+
+    cbar = plt.colorbar(im, ax=ax, fraction=0.03, pad=0.02)
+    cbar.set_label(cbar_label)
+
+    if text:
+        finite_vals = A_plot[np.isfinite(A_plot)]
+        mid = np.median(finite_vals) if finite_vals.size else 0.0
+
+        for r in range(A_plot.shape[0]):
+            for c in range(A_plot.shape[1]):
+                if TXT[r][c] == "":
+                    continue
+                val = A_plot[r, c]
+                if not np.isfinite(val):
+                    continue
+
+                color = "white" if val > mid else "black"
+
+                if FLAG[r][c] == "red":
+                    color = "red"
+                elif FLAG[r][c] == "white":
+                    color = "white"
+
+                ax.text(
+                    c, r, TXT[r][c],
+                    ha="center", va="center",
+                    fontsize=7,
+                    color=color,
+                )
+
+    plt.tight_layout()
+    if save:
+        plt.savefig(namefile + '.pdf', bbox_inches='tight')
+    plt.show()
+    
+# ------------------------------------------------------------
+# 3) Stepwise functional deviation curve
+# ------------------------------------------------------------
+
+def plot_stepwise_function_delta(history, normalize_by="sigma", eps=1e-12, annotate=True, save=False, namefile='file',figsize=(7, 3)):
+    """
+    Plot stepwise RMS change in predictions between consecutive snapshots.
+
+    Works even when:
+      - number of parameters changes
+      - some snapshots are missing yhat and are skipped
+      - sigma_noise is missing for some snapshots (normalization is skipped or fallback)
+
+    Parameters
+    ----------
+    history : list[dict]
+        snapshots from record_snapshot
+    normalize_by : {"sigma", None}
+        if "sigma": divides delta by sigma_noise of the *previous* snapshot (or current if missing)
+    annotate : bool
+        annotate points with (stage, removed_param, boundary) if available
+    """
+    # ---- collect valid snapshots ----
+    snaps = []
+    for s in history:
+        yhat = s.get("yhat", None)
+        if yhat is None:
+            # if you didn't store yhat, we can't compute deltas here robustly
+            continue
+        yhat = np.asarray(yhat).ravel()
+        if yhat.size == 0 or not np.all(np.isfinite(yhat)):
+            continue
+        snaps.append(s)
+
+    if len(snaps) < 2:
+        print("Need at least 2 snapshots with finite yhat to plot stepwise deltas.")
+        return
+
+    # ---- compute deltas ----
+    deltas = []
+    xvals = []   # integer step index in *filtered* sequence
+    labels = []
+
+    for i in range(1, len(snaps)):
+        prev = snaps[i-1]
+        cur  = snaps[i]
+
+        y0 = np.asarray(prev["yhat"]).ravel()
+        y1 = np.asarray(cur["yhat"]).ravel()
+
+        if y0.shape != y1.shape:
+            # should not happen if x,y fixed, but guard anyway
+            m = min(y0.size, y1.size)
+            y0 = y0[:m]
+            y1 = y1[:m]
+
+        rms = float(np.sqrt(np.mean((y1 - y0)**2)))
+
+        if normalize_by == "sigma":
+            sig = prev.get("sigma_noise", None)
+            if sig is None or not np.isfinite(sig) or sig <= 0:
+                sig = cur.get("sigma_noise", None)
+            if sig is not None and np.isfinite(sig) and sig > 0:
+                rms = rms / (float(sig) + eps)
+
+        deltas.append(rms)
+        xvals.append(i)
+
+        if annotate:
+            stage = cur.get("stage", "?")
+            rp = cur.get("removed_param", None)
+            bd = cur.get("boundary", None)
+            if rp is None:
+                labels.append(f"")
+            else:
+                labels.append(f"{rp}" +r'$\rightarrow$' f"{bd}")
+        else:
+            labels.append("")
+
+    # ---- plot ----
+    fig, ax = plt.subplots(1, 1, figsize=figsize)
+    ax.plot(xvals, deltas, marker="o", linewidth=1.5)
+
+    ax.set_xlabel("step index")
+    ax.set_ylabel("RMS Δf" + ("/σ" if normalize_by == "sigma" else ""))
+    ax.set_ylim([0,np.max(deltas)*1.2])
+    ax.set_xlim([0.9,np.max(xvals)+0.5])
+    #ax.set_title("Stepwise functional change between accepted pruning moves")
+    ax.grid(True, linestyle=":", linewidth=0.6, alpha=0.7)
+
+    if annotate:
+        for xv, yv, lab in zip(xvals, deltas, labels):
+            ax.annotate(lab, (xv, yv), textcoords="offset points", xytext=(4, 4),
+                        ha="left", va="bottom", fontsize=8)
+
+    plt.tight_layout()
+    if save:
+        plt.savefig(namefile+'.pdf', bbox_inches='tight')
+    plt.show()
+
+
+def plot_stepwise_cv_bic(history, mode="delta", annotate=True,
+                         save=False, namefile='file', figsize=(7, 3)):
+    """
+    Pruning trajectory in the quantities that drive the decision:
+    cross-validated MSE (left y-axis) and BIC (right y-axis).
+
+      mode = "delta"    -> per-move ΔCV (bars, left) and ΔBIC (line, right)
+      mode = "absolute" -> CV (left) and BIC (right) vs step
+
+    Reads snapshot fields 'criterion_value' (CV) and 'second_crit_value' (BIC).
+    For "delta" mode to include the first move, history[0] (the initial model)
+    must carry both values; otherwise the first bar is simply dropped. "absolute"
+    mode is unaffected.
+    """
+    steps = []
+    for s in history:
+        cv, bic = s.get("criterion_value"), s.get("second_crit_value")
+        try:
+            cv, bic = float(cv), float(bic)
+        except (TypeError, ValueError):
+            continue
+        if not (np.isfinite(cv) and np.isfinite(bic)):
+            continue
+        rp, bd = s.get("removed_param"), s.get("boundary")
+        steps.append((cv, bic, "" if rp is None else f"{rp}" + r"$\rightarrow$" + f"{bd}"))
+
+    if len(steps) < 2:
+        print("Need >=2 snapshots carrying criterion_value and second_crit_value.")
+        return
+
+    cvs  = np.array([t[0] for t in steps])
+    bics = np.array([t[1] for t in steps])
+    labels = [t[2] for t in steps]
+
+    fig, ax = plt.subplots(1, 1, figsize=figsize)
+    ax2 = ax.twinx()
+    c_cv, c_bic = "tab:blue", "tab:red"
+
+    if mode == "absolute":
+        xs = np.arange(len(cvs))
+        # BIC has no meaningful absolute scale (only differences carry
+        # information), so re-zero it to the original model: plot BIC - BIC_0,
+        # i.e. the cumulative BIC change relative to the starting expression.
+        bic_rel = bics - bics[0]
+        ax.plot(xs, cvs,     marker="o", color=c_cv,  lw=1.5, label="CV MSE")
+        ax2.plot(xs, bic_rel, marker="s", color=c_bic, lw=1.5, label=r"BIC $-$ BIC$_0$")
+        ax.set_ylabel("CV MSE", color=c_cv)
+        ax2.set_ylabel(r"BIC $-$ BIC$_0$ (vs original)", color=c_bic)
+        tick_labels = labels
+    else:  # delta
+        xs = np.arange(1, len(cvs))
+        ax.bar(xs, np.diff(cvs), width=0.6, color=c_cv, alpha=0.55, label=r"$\Delta$CV")
+        ax.axhline(0.0, color="0.4", lw=0.8)
+        ax2.plot(xs, np.diff(bics), marker="s", color=c_bic, lw=1.5, label=r"$\Delta$BIC")
+        ax.set_ylabel(r"$\Delta$CV MSE", color=c_cv)
+        ax2.set_ylabel(r"$\Delta$BIC", color=c_bic)
+        tick_labels = labels[1:]
+
+    ax.set_xticks(xs)
+    ax.set_xticklabels(tick_labels if annotate else [""] * len(xs),
+                       rotation=45, ha="right", fontsize=8)
+    ax.set_xlabel("pruning move")
+    ax.tick_params(axis="y", labelcolor=c_cv)
+    ax2.tick_params(axis="y", labelcolor=c_bic)
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="best", fontsize=8)
+    ax.grid(True, axis="y", linestyle=":", linewidth=0.5, alpha=0.5)
+    plt.tight_layout()
+    if save:
+        plt.savefig(namefile + ".pdf", bbox_inches="tight")
+    plt.show()
+
+
+# ------------------------------------------------------------
+# 4) Scatter with arrow: summarize effect on population
+# ------------------------------------------------------------
+
+def fancy_scatter_arrow_plot(ox,oy,nx,ny,ax,old_label='original',new_label='emergent'):
+    # --- plot ---
+    
+    ax.scatter(ox, oy, label=old_label)
+    ax.scatter(nx, ny, label=new_label, s=25)
+    ax.legend()
+
+    # --- helper: add arrow ---
+    def add_arrow(ax, x1, y1, x2, y2, same_point=False):
+        if same_point:
+            # curved / loop-like arrow
+            arrow = FancyArrowPatch(
+                (x1, y1), (x2, y2),
+                connectionstyle="arc3,rad=0.4",
+                arrowstyle='->',
+                mutation_scale=12,
+                lw=1.0,
+                color='none',
+                alpha=0.9
+            )
+        else:
+            # straight arrow
+            arrow = FancyArrowPatch(
+                (x1, y1), (x2, y2),
+                connectionstyle="arc3,rad=0.0",
+                arrowstyle='->',
+                mutation_scale=10,
+                lw=1.0,
+                color='gray',
+                alpha=0.7
+            )
+        ax.add_patch(arrow)
+
+    # --- draw arrows ---
+    for xb_old, yn_old, xb_new, yn_new in zip(ox, oy, nx, ny):
+        
+        # detect overlap (tolerant because of log scale + float noise)
+        same_point = (np.isclose(xb_old, xb_new, rtol=1e-5) and 
+                    np.isclose(yn_old, yn_new, rtol=1e-5))
+        
+        add_arrow(ax, xb_old, yn_old, xb_new, yn_new, same_point=same_point)

@@ -1,0 +1,11 @@
+{
+  "columns": {
+    "x1": "eastwest",
+    "x2": "northsouth",
+    "x3": "angle",
+    "x4": "radialposition"
+  },
+  "test_size": 0.25,
+  "random_state": 0,
+  "source": "PMLB"
+}

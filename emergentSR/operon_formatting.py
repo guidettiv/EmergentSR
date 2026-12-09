@@ -1,41 +1,22 @@
 """
-emergentSR.operon_formatting
-============================
+operon_formatting.py
+====================
 
-Import / preprocessing pipeline that turns Operon symbolic-regression
-expressions into pruning-ready SymPy models, plus the Friedman benchmark
-helpers used by ``operon_ablation.py``.
+From SR population files to sympy models for the pruning library.
 
-Pre-processing choices
-----------------------
-1. Variable assumption ``"nonnegative"`` for the Friedman wrapper.  All
-   Friedman inputs live in [0, 1], so SymPy can prove nonnegativity and
-   collapses trivial absolute values (``Abs(x3) -> x3``,
-   ``sqrt(Abs(x1*x2)) -> sqrt(x1*x2)``) while keeping ``Abs(C*x3 + C)``
-   (interior of unknown sign).
+read_sr_population_file
+    one population (Pareto front) per file: filename, MSE_train, MSE_test, expression, ...
+create_friedman_operon_model_from_string, create_model_from_string
+    parse an Operon expression, fold pure-constant arithmetic, rewrite
+    exp(c + f(x)) as exp(c) exp(f(x)), and turn every remaining numeric leaf into its
+    own parameter (occurrence-wise), initialised at the SR value. Structural numbers
+    (|v| in {0, 1, 2, 3, 1/2, 1/3, 2/3}) stay numbers. Inputs are declared nonnegative
+    when the data allow it, so that sympy simplifies absolute values of inputs.
+generate_friedman_test, generate_friedman_nonlin_additive_test
+    noiseless 1000-point Friedman test sets (seed 24).
 
-2. Targeted exponential normalization (``_normalize_exponentials``):
-   ``exp(const + var) -> exp(const) * exp(var)``.  In ``C0 * exp(C1 + f(x))``
-   only ``C0 * exp(C1)`` is identifiable, so the additive constant is folded
-   into the multiplicative coefficient.  Implemented as a targeted recursion
-   (not ``sp.expand``) to avoid blow-up on large nested Operon trees.
-
-3. ``_rewrite_numeric_powers_to_exp`` only rewrites positive numeric bases.
-   A negative numeric base raised to a symbolic exponent would give a complex
-   ``log``; such terms are left untouched (they are complex / NaN on real
-   data, as Operon's ``pow``) and a warning is emitted.
-
-4. Occurrence-wise constant extraction
-   (``replace_numeric_constants_occurrencewise``): each numeric leaf becomes
-   its own parameter.  Merging by value would silently couple unrelated
-   coefficients (``C0*x1 + C0*x2``) and corrupt the identifiability analysis.
-   Pure-constant arithmetic is folded beforehand, so this does not inflate the
-   parameter count.
-
-5. Structural numbers are protected by value (``PROTECTED_VALUES``): after
-   ``evalf`` every number is a Float, so small integers {-3..3} (powers, sign
-   flips) and simple rational exponents {+-1/2, +-1/3, +-2/3} are recognised
-   within ``PROTECT_TOL`` and kept out of the parameter list.
+A negative numeric base raised to a symbolic exponent is left untouched and reported as
+a warning (the term is undefined on real data, as in Operon).
 """
 
 import sympy as sp
@@ -82,7 +63,7 @@ TRANSFORMS = standard_transformations + (
 
 
 # ============================================================
-# 0a) Protected structural values (protect by value, not type)
+# 0a) Protected structural values (Bug 3: protect by value, not type)
 # ============================================================
 
 # Small integers (structural powers, the +-1 in (...-1)**2, sign flips) plus
@@ -107,7 +88,7 @@ def _is_protected_value(num, protected_values=PROTECTED_VALUES, tol=PROTECT_TOL)
 
 
 # ============================================================
-# 0b) Targeted exponential normalization
+# 0b) Targeted exponential normalization (Bug 2 / problem 2)
 # ============================================================
 
 def _normalize_exponentials(expr: sp.Expr, xs) -> sp.Expr:
@@ -152,7 +133,7 @@ def _normalize_exponentials(expr: sp.Expr, xs) -> sp.Expr:
 
 
 # ============================================================
-# 0c) Numeric-base power rewriting (positive bases only)
+# 0c) Numeric-base power rewriting (Bug 1: guard on positive base)
 # ============================================================
 
 def _rewrite_numeric_powers_to_exp(expr: sp.Expr, warnings=None) -> sp.Expr:
@@ -165,11 +146,14 @@ def _rewrite_numeric_powers_to_exp(expr: sp.Expr, warnings=None) -> sp.Expr:
     constants) into a single log-scale coefficient inside ``exp``, keeping the
     Fisher information matrix well-conditioned.
 
+    Bug 1 fix
+    ---------
     The rewrite fires only when ``base.is_positive``.  A *negative* numeric
     base raised to a symbolic exponent would produce a complex ``log`` (e.g.
-    ``log(-654.5) = 6.48 + i*pi``).  Such a term is already complex / NaN on
-    real data (Operon's ``pow`` returns NaN there), so it is left untouched and
-    a warning is recorded instead of injecting an imaginary part.
+    ``log(-654.5) = 6.48 + i*pi``).  Such a term is
+    already complex / NaN on real data (Operon's ``pow`` returns NaN there), so
+    it is left untouched and a warning is recorded instead of corrupting the
+    expression with an imaginary part.
     """
     if expr.is_Atom:
         return expr
@@ -245,7 +229,7 @@ def extract_xy_from_dataset(dataset: pd.DataFrame, x_cols, y_col="target"):
 
 
 # ============================================================
-# 3) Occurrence-wise constant -> parameter replacement
+# 3) Occurrence-wise constant -> parameter replacement (Bug 2 + Bug 3)
 # ============================================================
 
 def replace_numeric_constants_occurrencewise(
@@ -257,13 +241,13 @@ def replace_numeric_constants_occurrencewise(
     """
     Replace every (non-protected) numeric leaf with its OWN free parameter.
 
-    Identical numeric values appearing in different structural slots become
-    *different* parameters.  This avoids
+    Identical numeric values appearing in
+    different structural slots become *different* parameters.  This avoids
     silently coupling unrelated coefficients (the ``C0*x1 + C0*x2`` artifact)
     and is the correct behaviour for an identifiability / pruning analysis.
 
-    Protection
-    ----------
+    Protection (Bug 3)
+    ------------------
     A numeric leaf is left untouched (not parametrized) when its value is within
     ``protect_tol`` of a protected structural value (small integers and simple
     rational root exponents).  After ``evalf`` these are all Floats, so the test
@@ -470,13 +454,187 @@ def create_friedman_operon_model_from_string(
 
 
 # ============================================================
-# 5) Warm starts, population file, misc helpers
+# 5) Robust numeric evaluation + diagnostics
 # ============================================================
+
+def robust_eval_lambdified(f, X, theta=None):
+    """Evaluate a lambdified function on matrix X; failed entries become NaN."""
+    X = np.asarray(X, dtype=float)
+    cols = [X[:, j] for j in range(X.shape[1])]
+
+    if theta is None:
+        out = f(*cols)
+    else:
+        out = f(*tuple(theta), *cols)
+
+    arr = np.asarray(out)
+
+    if arr.shape == ():
+        return np.full(X.shape[0], float(arr), dtype=float)
+
+    if arr.dtype != object:
+        arr = np.asarray(arr, dtype=float)
+        if arr.size == 1:
+            return np.full(X.shape[0], float(arr.ravel()[0]), dtype=float)
+        return arr.ravel()
+
+    y = np.full(arr.shape, np.nan, dtype=float)
+
+    bad = 0
+    it = np.nditer(arr, flags=["multi_index", "refs_ok"], op_flags=["readonly"])
+    for v in it:
+        val = v.item()
+        idx = it.multi_index
+        try:
+            y[idx] = float(val)
+        except Exception:
+            try:
+                y[idx] = float(sp.N(val))
+            except Exception as e2:
+                bad += 1
+                if bad <= 5:
+                    print(
+                        f"[robust_eval] failed at {idx}: "
+                        f"type={type(val)} value={val}\n  err={e2}"
+                    )
+
+    if bad > 0:
+        print(f"[robust_eval] total failed points: {bad}/{arr.size}")
+
+    if y.size == 1:
+        return np.full(X.shape[0], float(y.ravel()[0]), dtype=float)
+
+    return y.ravel()
+
+
+def eval_model(model_func, x_tuple, params=None, theta=None):
+    """Correct calling convention for model_func."""
+    if params is None or len(params) == 0:
+        return np.asarray(model_func(*x_tuple))
+    if theta is None:
+        raise ValueError("theta must be provided when params are present.")
+    return np.asarray(model_func(*tuple(theta), *x_tuple))
+
 
 def init_from_map(params, init_map, fallback=np.nan):
     """Return a parameter vector ordered like ``params`` using ``init_map``."""
     return np.array([init_map.get(p, fallback) for p in params], dtype=float)
 
+
+# ============================================================
+# 6) Direct parse without reparametrization (for comparison)
+# ============================================================
+
+def parse_direct(expr_str, x_cols, expr_var_names=None, variable_assumption="real"):
+    """
+    Directly parse an expression without replacing numeric constants.
+
+    Uses ``evaluate=False`` so the parsed expression keeps the original
+    structure, making the numeric comparison meaningful.
+    """
+    x_cols = list(x_cols)
+
+    if expr_var_names is None:
+        expr_var_names = x_cols
+    else:
+        expr_var_names = list(expr_var_names)
+
+    if len(x_cols) != len(expr_var_names):
+        raise ValueError("x_cols and expr_var_names must have the same length.")
+
+    if variable_assumption == "positive":
+        xs = [sp.Symbol(c, positive=True) for c in x_cols]
+    elif variable_assumption == "nonnegative":
+        xs = [sp.Symbol(c, nonnegative=True) for c in x_cols]
+    elif variable_assumption == "real":
+        xs = [sp.Symbol(c, real=True) for c in x_cols]
+    else:
+        raise ValueError(
+            "variable_assumption must be one of: "
+            "'real', 'positive', 'nonnegative'."
+        )
+
+    x_symbols = dict(zip(expr_var_names, xs))
+    local = {**ALLOWED_FUNCS, **x_symbols}
+
+    e = parse_expr(
+        expr_str, local_dict=local, transformations=TRANSFORMS, evaluate=False,
+    )
+    f = sp.lambdify(tuple(xs), e, modules=LAMBDA_MODULES)
+    return e, xs, f
+
+
+def compare_original_vs_mapped(
+    dataset: pd.DataFrame,
+    x_cols,
+    expr_original: str,
+    model_sym_mapped: sp.Expr,
+    init_map: dict,
+    expr_var_names=None,
+    y_col="target",
+    nrows=50,
+):
+    """
+    Compare the original expression (parsed directly) against the mapped
+    expression with constants substituted back from ``init_map``.
+
+    They should agree numerically up to floating-point tolerance on the data
+    domain.  Note: this is a *numeric*
+    check at the init values; it cannot detect parameter degeneracy on its own.
+    The import pipeline removes structural redundancy up front (constant folding,
+    exp normalization, occurrence-wise extraction), so any non-identifiability
+    that remains is genuine and is left for the pruning stage.
+    """
+    x_cols = list(x_cols)
+
+    if expr_var_names is None:
+        expr_var_names = [f"X{i + 1}" for i in range(len(x_cols))]
+
+    eA, xsA, fA = parse_direct(
+        expr_original,
+        x_cols=x_cols,
+        expr_var_names=expr_var_names,
+        variable_assumption="real",
+    )
+
+    eB = model_sym_mapped.xreplace(init_map)
+    fB = sp.lambdify(tuple(xsA), eB, modules=LAMBDA_MODULES)
+
+    X = dataset[x_cols].to_numpy(float)[:nrows]
+
+    yA = robust_eval_lambdified(fA, X)
+    yB = robust_eval_lambdified(fB, X)
+
+    mask = np.isfinite(yA) & np.isfinite(yB)
+    print("finite points:", int(mask.sum()), "/", len(mask))
+
+    if mask.any():
+        diffs = np.abs(yA[mask] - yB[mask])
+        print("max abs diff:", float(np.max(diffs)))
+        print("mean abs diff:", float(np.mean(diffs)))
+        print(
+            "allclose (1e-9):",
+            bool(np.allclose(yA[mask], yB[mask], rtol=1e-9, atol=1e-9)),
+        )
+    else:
+        print("No finite points to compare.")
+
+    print("\nStructural check:")
+    print("Abs in original parsed:", bool(eA.has(sp.Abs)))
+    print("Abs in mapped expr:    ", bool(model_sym_mapped.has(sp.Abs)))
+
+    return {
+        "expr_original_sympy": eA,
+        "expr_mapped_back": eB,
+        "y_original": yA,
+        "y_mapped_back": yB,
+        "finite_mask": mask,
+    }
+
+
+# ============================================================
+# 7) Read SR population file + misc helpers
+# ============================================================
 
 def read_sr_population_file(path, **read_csv_kwargs):
     """Read the population/results file (filename, MSE_train, MSE_test, expression)."""
@@ -514,9 +672,9 @@ def friedman_true_model(kind, xs):
     )
 
 
+
+
 def generate_friedman_nonlin_additive_test(n, noiselvl,suffix='test',seed=24):
-    """Friedman (MARS 4.2) additive test set; also written to
-    ``friedman_additive_n-<n>_sigma-<noiselvl>_<suffix>.csv.gz`` in the cwd."""
     def inner(X, sigma, name_suffix):
         n = X.shape[0]
         # J.H. Friedman, Multivariate adaptive regression splines
@@ -558,8 +716,6 @@ def generate_friedman_nonlin_additive_test(n, noiselvl,suffix='test',seed=24):
     return df
 
 def generate_friedman_test(n,noiselvl,suffix='test',seed=24):
-    """Friedman (MARS 4.3) test set; also written to
-    ``friedman_sigma-<noiselvl>_<suffix>.csv.gz`` in the cwd."""
     def inner(X, sigma, name_suffix):
         n = X.shape[0]
         # J.H. Friedman, Multivariate adaptive regression splines
@@ -599,3 +755,36 @@ def generate_friedman_test(n,noiselvl,suffix='test',seed=24):
     X_test = np.random.rand(n, 10)
     df=inner(X_test, noiselvl, suffix)
     return df
+
+def compute_operon_original_train_test_mse(row,train,test):
+
+    test_df=test.copy()
+    train_df=train.copy()
+    test_df.columns=[f"X{i}" for i in range(1, 11)]+['Y']
+    train_df.columns=[f"X{i}" for i in range(1, 11)]+['Y']
+
+    # Create symbols
+    X = sp.symbols("X1:11")  # X1, X2, ..., X10
+
+    # Optional but recommended: make parsing explicit
+    local_dict = {f"X{i}": X[i-1] for i in range(1, 11)}
+
+    expr_str = row["expression"].replace("^", "**")
+
+    from sympy.parsing.sympy_parser import T  # T[:11] = all transformations except rationalize (index 11)
+
+    try:
+        expr = sp.parse_expr(expr_str, local_dict=local_dict, transformations="all")
+        f = sp.lambdify(X, expr, modules=["numpy"])
+    except ValueError:
+        expr = sp.parse_expr(expr_str, local_dict=local_dict, transformations=T[:11])
+        f = sp.lambdify(X, expr, modules=["numpy"])
+
+
+    # Evaluate on train_df
+    y_pred_train = f(*(train_df[f"X{i}"].to_numpy() for i in range(1, 11)))
+    y_pred_test = f(*(test_df[f"X{i}"].to_numpy() for i in range(1, 11)))
+
+    train_mse=np.mean((y_pred_train-train_df['Y'])**2)
+    test_mse=np.mean((y_pred_test-test_df['Y'])**2)
+    return train_mse, test_mse
