@@ -1,106 +1,97 @@
-# emergentSR — Fisher-geometry pruning for symbolic regression
+# EmergentSR
 
-Symbolic-regression (SR) models are often over-parametrised: several constants
-compensate each other, some terms are not supported by the data, and the fitted
-expression is larger than the function that generated the data. `emergentSR`
-prunes a fitted symbolic model by applying, one at a time, the parameter
-reductions that the data cannot distinguish from the current fit.
+Fisher-geometric pruning (FGP) of symbolic-regression expressions: the pruning library, the
+controlled experiments, and the Operon and PySR Pareto fronts on which the pruning is evaluated.
 
-## Method in brief
-
-At the current fit, the Fisher information `F = JᵀJ / σ²` is used to nominate
-candidate moves:
-
-| move | description |
-|---|---|
-| `θ_k → 0`, `θ_k → 1` | remove a term / a coefficient |
-| `θ_k → ±∞` | saturation (distance computed through `φ_k = arctan θ_k`) |
-| `θ_i = ±θ_j` | signed identification (gauge fixing) |
-
-Candidates come from four modes — numerically **unidentifiable** directions
-(flagged on the Fisher spectrum, representatives chosen by pivoted-QR subset
-selection), and identifiable parameters whose **zero**, **infinity** or
-**signed-identification** boundary is within reach in Fisher distance. Every
-candidate is refitted; a move is accepted only if the K-fold CV-MSE stays
-within `β · CV_current`, and BIC only breaks ties between moves that CV cannot
-distinguish. The accepted model is refitted with tight tolerances and the
-procedure is repeated until nothing more can be removed.
-
-## Repository layout
+## Layout
 
 ```
-emergentSR/
-    emergent.py            fitting, Fisher geometry, pruning drivers, case studies
-    ablation_variants.py   baselines: sloppy_only, zero_only, magnitude, no_cv_bic
-    operon_formatting.py   Operon expression import + Friedman benchmark helpers
-    plotting.py            figures used by the tutorial notebook
-Case_studies_notebook.ipynb   step-by-step tutorial on one controlled case study
-ablation_case_studies.py      full method vs baselines on all controlled case studies
-operon_ablation.py            full method vs baselines on Operon SR populations
-SR_population_models/         Operon populations (expressions.txt) and Friedman training sets
+code/
+  emergentSR/            pruning library: FGP (emergent.py), comparison operators (ablation_variants.py),
+                         expression parsing and Friedman test sets (operon_formatting.py)
+  synthetic/             controlled experiments and the motivating example (notebook)
+  SR_run/                SR searches producing the Pareto fronts; PMLB splits; hold-out (gate) sets
+  SR_population_model/   data splits, Pareto fronts, scripts running FGP and the operators on the fronts
+    <dataset>_train.csv  <dataset>_test.csv  <dataset>_gate.csv  <dataset>_columns.json
+    operon/<dataset>/expressions.txt   pysr/<dataset>/expressions.txt
+  analysis/              feature retention, sensitivity, runtime and hold-out analyses of the results
+  paths.py  environment.yml
+results/                 outputs of the runs and of the analyses (created on first use)
 ```
 
 ## Installation
 
-```bash
-conda env create -f environment.yml && conda activate emergentsr
-# or
-pip install -r requirements.txt
+```
+conda env create -f code/environment.yml
+conda activate emergentsr
 ```
 
-Run everything from the repository root so that `emergentSR` is importable.
-
-## Usage
-
-**Tutorial.** Open `Case_studies_notebook.ipynb`; all settings are in a single
-cell (case study, noise level, Fisher thresholds, acceptance band).
-
-**Controlled case studies** (10 models × 2 noise levels × 30 seeds, five methods):
-
-```bash
-python ablation_case_studies.py                 # all case studies
-python ablation_case_studies.py nested bessel   # a subset
-```
-
-Outputs go to `results_ablation_cases/`.
-
-**Operon populations** (paired Wilcoxon comparison of the five methods):
-
-```bash
-python operon_ablation.py friedman_sigma-1.0 [max_rows]   # one population
-python operon_ablation.py <shard_id> <n_shards>            # shard all populations
-```
-
-Outputs go to `results_ablation/`. The number of workers is read from
-`SLURM_CPUS_PER_TASK` (default: all CPUs).
+The pip packages (pyoperon, PySR, PMLB, scikit-learn) are needed only to regenerate the Pareto
+fronts and the PMLB splits.
 
 ## Minimal example
 
-```python
-import numpy as np
-from emergentSR.emergent import (create_model, compute_lambdify_and_mle_estimates,
-    kfold_cv_mse_for_sympy_model, bic_for_sympy_model,
-    compute_eigenvecs_eigenvals_and_alignment, remove_and_recalibrate_sloppy_parameters)
+`code/synthetic/motivating_example.ipynb` (run from `code/synthetic/`), or
 
-np.random.seed(0)
-x, y, model_sym, xs, params, f_true, y_true = create_model("nested", 100, 0.5)
-bounds = [(-100, 100)]
-theta, sigma, f, jac = compute_lambdify_and_mle_estimates(model_sym, params, xs, x, y, bounds, 0.0, 0.1)
-cv, _ = kfold_cv_mse_for_sympy_model(model_sym, params, xs, x, y, bounds, 0.0, 0.1, guess_init=list(theta))
-bic = bic_for_sympy_model(params, f, theta, x, y)
-df = compute_eigenvecs_eigenvals_and_alignment(params, jac, theta, x, y, sigma, f)
-
-out = remove_and_recalibrate_sloppy_parameters(
-    model_sym, params, f, jac, theta, xs, x, y, sigma, df, bounds, 0.0, 0.1,
-    beta=0.1, criterion="CV", criterion_value=cv, second_crit="BIC", second_crit_value=bic,
-    pruning_mode="unidentifiability", cv_equiv_k=2, lambda_gap_threshold=25.0)
-print(out[0])   # pruned expression after one mode; see the notebook for the full loop
+```
+python code/synthetic/motivating_example.py            # one run: summary figure in results/synthetic/motivating_example/
 ```
 
-## Citation
+## Controlled experiments
 
-If you use this code, please cite the accompanying paper: Guidetti V., La Rocca L., Olivetti de França F., Kronberger G., "From Overparameterised Expressions to Parsimonious Models: Fisher-Geometric Pruning for Symbolic Regression", (under review). 
+```
+python code/synthetic/ablation_case_studies.py         # FGP and the four operators: 10 problems x 2 noise levels x 30 seeds
+python code/synthetic/robustness_case_studies.py       # sensitivity of FGP to beta, tau, kappa
+```
 
-## License
+Outputs in `results/synthetic/`.
 
-MIT — see `LICENSE`.
+## Pareto fronts
+
+Datasets: Friedman with sigma in {0.5, 1.0, 13.6} (n = 100); additive Friedman with n in {50, 100, 1000}
+(sigma = 1); PMLB 227_cpu_small, 547_no2, 690_visualizing_galaxy. One front per SR system and dataset in
+`code/SR_population_model/<system>/<dataset>/expressions.txt` (columns filename, MSE_train, MSE_test,
+expression, ...). Friedman test sets are generated on first use (1000 noiseless points, seed 24); PMLB test
+splits: `<dataset>_test.csv`; hold-out sets: `<dataset>_gate.csv`.
+
+To regenerate (existing fronts are skipped; `--redo` replaces them and keeps a backup):
+
+```
+python code/SR_run/prepare_real_data.py                # PMLB train/test splits
+python code/SR_run/make_gate_sets.py                   # hold-out sets
+python code/SR_run/run_sr_fronts.py --backend pysr     # or --backend operon; --datasets real for PMLB
+```
+
+## FGP on the fronts
+
+From `code/SR_population_model/`:
+
+```
+python pysr_ablation.py friedman_sigma-1.0 2           # first two expressions of one front (quick check)
+python operon_ablation.py 547_no2                      # one Operon front
+bash ablation_launch.sh pysr                           # all PySR fronts, locally
+sbatch --array=0-17 ablation_launch.sh                 # all fronts, SLURM
+BETA=0.2 bash ablation_launch.sh pysr                  # another tolerance beta
+EXTRA="--gate holdout" bash ablation_launch.sh 0       # hold-out setting
+python run_magnitude_cv.py --system pysr               # magnitude proposal with the CV gate
+```
+
+Results in `results/<system>/ablation_beta<beta>/` (`ablation_holdout_beta<beta>/` for the hold-out setting):
+one `row_<i>.pkl` per expression (reruns skip finished rows) and `ablation_tidy_<dataset>.csv`.
+
+## Analyses
+
+From `code/analysis/`, after the runs above (inputs from `results/`, outputs in `results/analysis/`;
+set `EMERGENTSR_RESULTS` / `EMERGENTSR_ANALYSIS` to read or write elsewhere):
+
+```
+python make_pareto_tables.py --system operon           # Pareto dominance of FGP against each operator, per front
+python make_front_level.py                             # across fronts, every beta (sensitivity to beta)
+python make_holdout_figure.py                          # hold-out setting against the main setting
+python make_holdout_fronts_table.py                    #   per-front table with across-front tests
+python term_classes.py operon 0.1                      # feature retention: classes of the inputs (slow, cached)
+python make_input_selectivity_figure.py                #   irrelevant inputs eliminated, relevant inputs lost
+python make_tab_inputs.py                              #   free / entangled, protected / exposed
+python make_runtime.py                                 # runtime per operator, scaling with the number of parameters
+python make_robustness_cases.py                        # sensitivity of FGP to beta, tau, kappa (controlled problems)
+```
