@@ -126,7 +126,7 @@ PYSR_CFG = dict(
         "sqrtabs": lambda x: sp.sqrt(sp.Abs(x)),
     },
     maxsize=100,                         # same nominal node limit as Operon (PySR counts c*x as 3 nodes)
-    niterations=100,                     # PySR default
+    niterations=1000,                    # all datasets, as in the paper
     elementwise_loss="L2DistLoss()",     # MSE: same ranking as the Gaussian NLL with known sigma
     precision=64,                        # float32 lets PySR fit noise through rounding (e.g. cos of 1e12):
                                          # such formulas do not reproduce in float64, where FGP works
@@ -502,7 +502,7 @@ def main(argv=None):
     ap.add_argument("--deterministic", action="store_true", help="pysr only: serial, bit-reproducible, slower")
     ap.add_argument("--timeout", type=int, default=None, help="pysr only: seconds per run")
     ap.add_argument("--maxsize", type=int, default=None, help="pysr only: override maxsize (default 100)")
-    ap.add_argument("--niterations", type=int, default=None, help="pysr only: override niterations (default 100)")
+    ap.add_argument("--niterations", type=int, default=None, help="pysr only: override niterations (default 1000)")
     ap.add_argument("--precision", type=int, choices=[32, 64], default=None,
                     help="pysr only: floating-point precision of the search (default 64)")
     ap.add_argument("--no-check", action="store_true", help="skip the test-set cross-check")

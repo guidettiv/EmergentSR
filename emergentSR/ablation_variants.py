@@ -152,7 +152,7 @@ def prune_sloppy_only(
     xs, x, y, sigma_noise, df, def_bounds, init_loc, init_scale,
     beta, criterion, criterion_value=None, second_crit="BIC", second_crit_value=None,
     node_states=None, verbose=False, snr_sq=16, ident_threshold=0.01,
-    selection_tol=1e-2, cv_equiv_k=0.05, history=None, cancel_removable=False,
+    selection_tol=1e-2, cv_equiv_k=2.0, history=None, cancel_removable=False,
     screening_ftol=1e-4, screening_gtol=1e-4, screening_maxiter=500,
     **kwargs
 ):
@@ -244,7 +244,7 @@ def prune_zero_only(
     xs, x, y, sigma_noise, df, def_bounds, init_loc, init_scale,
     beta, criterion, criterion_value=None, second_crit=None, second_crit_value=None,
     node_states=None, verbose=False, snr_sq=16,
-    selection_tol=1e-2, history=None, cv_equiv_k=0.05, cancel_removable=False,
+    selection_tol=1e-2, history=None, cv_equiv_k=2.0, cancel_removable=False,
     **kwargs
 ):
     """Classical zero-pruning: drop any parameter whose Wald statistic to the
@@ -292,7 +292,7 @@ def prune_magnitude(
     xs, x, y, sigma_noise, df, def_bounds, init_loc, init_scale,
     beta=None, criterion=None, criterion_value=None, second_crit="BIC",
     second_crit_value=None, node_states=None, verbose=False,
-    magnitude_frac=0.05, scale="max", history=None, report_cv=True,
+    magnitude_frac=0.01, scale="max", history=None, report_cv=True,
     **kwargs
 ):
     """Well-established magnitude pruning (Han et al. style), test-free.
@@ -415,8 +415,8 @@ def prune_magnitude_cv(
     new_model_sym, new_params, model_func, jac_funcs, theta_mle,
     xs, x, y, sigma_noise, df, def_bounds, init_loc, init_scale,
     beta, criterion, criterion_value=None, second_crit="BIC", second_crit_value=None,
-    node_states=None, verbose=False, magnitude_frac=0.05, scale="max",
-    selection_tol=1e-2, cv_equiv_k=0.05, history=None, cancel_removable=False,
+    node_states=None, verbose=False, magnitude_frac=0.01, scale="max",
+    selection_tol=1e-2, cv_equiv_k=2.0, history=None, cancel_removable=False,
     screening_ftol=1e-4, screening_gtol=1e-4, screening_maxiter=500,
     **kwargs
 ):
@@ -634,7 +634,7 @@ def prune_no_cv_bic(
     beta, criterion="CV", criterion_value=None, second_crit="BIC",
     second_crit_value=None, node_states=None, verbose=False,
     snr_sq=16, ident_threshold=0.01, selection_tol=1e-2, bic_accept_band=3.0,
-    lambda_threshold=-10.0, lambda_gap_threshold=30.0,
+    lambda_threshold=-10.0, lambda_gap_threshold=25.0,
     history=None, cancel_removable=False, report_cv=True,
     screening_ftol=1e-4, screening_gtol=1e-4, screening_maxiter=500,
     **kwargs

@@ -1070,7 +1070,7 @@ def compute_lambdify_and_mle_estimates(
 def unidentifiable_parameter_set(
     eigvals, eigvecs,
     lambda_threshold=-10.0,
-    lambda_gap_threshold=30.0,
+    lambda_gap_threshold=25.0,
     tie_frac=0.9,
     tie_cos=0.9,
     eps=1e-7,
@@ -1537,7 +1537,7 @@ def rel_diff(x):
     den = (np.abs(x[:, None]) + np.abs(x[None, :])) / 2
     return num / den
 
-def sort_identical_values(x, threshold=0.05):
+def sort_identical_values(x, threshold=0.01):
 
     diffmatrix=rel_diff(x)
     # Upper triangular part, excluding diagonal
@@ -1553,7 +1553,7 @@ def sort_identical_values(x, threshold=0.05):
     pairs_sorted = list(zip(i_f[order], j_f[order], d_f[order]))
     return pairs_sorted
 
-def signed_identification_candidates(params, theta_mle, threshold=0.05):
+def signed_identification_candidates(params, theta_mle, threshold=0.01):
     """
     Find pairs of parameters with similar absolute value.
 
@@ -1676,7 +1676,7 @@ def find_saturation_bound(remove_par, saturation_type_dict, model_sym, model_fun
                           verbose=False, second_crit='BIC', second_crit_value=None, selection_tol=1e-2,
                           screening_ftol=1e-4, screening_gtol=1e-4, screening_maxiter=500,
                           n_jobs_cv=1, cv_improve_bic_guard=6, cv_not_improve_bic_guard=6.0, cv_equiv_rtol=0.10,
-                          cv_improve_k=1.0, cv_equiv_k=1.0, bic_equiv_tol=1.0, cancel_removable=False):
+                          cv_improve_k=1.0, cv_equiv_k=2.0, bic_equiv_tol=1.0, cancel_removable=False):
     """
     Returns the best saturation (0, +oo, -oo) for `remove_par` by re-fitting
     and comparing function change under the reduced/saturated model.
@@ -2099,7 +2099,7 @@ def remove_and_recalibrate_sloppy_parameters(
     node_states=None, verbose=False, plot=False, snr_sq=16,
     ident_threshold=0.01,
     lambda_threshold=-10.0,
-    lambda_gap_threshold=30.0,  selection_tol=1e-2,
+    lambda_gap_threshold=25.0,  selection_tol=1e-2,
     tie_frac=0.9,
     pruning_mode="unidentifiability",
     history=None,
@@ -2113,7 +2113,7 @@ def remove_and_recalibrate_sloppy_parameters(
     cv_not_improve_bic_guard=6.0,
     cv_equiv_rtol=0.10,
     cv_improve_k=1.0,
-    cv_equiv_k=1.0,
+    cv_equiv_k=2.0,
     bic_equiv_tol=1.0,
     cancel_removable=False,
 ):
@@ -2724,7 +2724,7 @@ def pruning_move_priority(lim):
 def select_best_pruning_result(
     results,
     criterion,
-    beta=1.0,
+    beta=0.1,
     sigma_noise=None,
     current_cv=None,
     selection_tol=1e-3,
@@ -2735,7 +2735,7 @@ def select_best_pruning_result(
     cv_not_improve_bic_guard=6.0,
     cv_equiv_rtol=0.10,
     cv_improve_k=1.0,
-    cv_equiv_k=1.0,
+    cv_equiv_k=2.0,
     bic_equiv_tol=1.0,
     eps=1e-12,
 ):
